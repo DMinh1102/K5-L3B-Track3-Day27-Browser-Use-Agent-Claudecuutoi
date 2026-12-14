@@ -8,6 +8,8 @@ from harness.runtime.memory_schema import ensure_memory_structure, normalize_dom
 from harness.runtime.types import Snapshot
 
 _STAMP_RE = re.compile(r"\b(LC-\d{2,4})\b", re.IGNORECASE)
+# Mã tài khoản dừng trước từ viết hoa dính liền (nhãn nút "Copy" trong chữ của trang).
+_RECEIVER_END = r"(?=(?-i:[A-Z][a-z])|[^A-Za-z0-9_-]|$)"
 _RECEIVER_LABELED_RE = re.compile(
     r"(?:tài\s*khoản\s*nhận(?:\s*cọc)?(?:\s*chính\s*thức)?(?:\s*của\s*thư\s*viện)?)\s*[:\-]?\s*\n?\s*([A-Z]{2,5}-[A-Z0-9]+(?:-[A-Z0-9]+)*?)(?=(?:Copy|Sao\s*chép|\s|$|[^A-Z0-9_-]))",
     re.IGNORECASE,
