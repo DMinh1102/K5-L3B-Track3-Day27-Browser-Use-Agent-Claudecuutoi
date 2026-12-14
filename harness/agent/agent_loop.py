@@ -1,4 +1,14 @@
-"""Mô-đun [6] — Vòng suy luận 1 bước gọi LLM thật có fast-path WAI-ARIA $0 & tự sửa lỗi (`harness/agent/agent_loop.py`)."""
+"""Mô-đun [6] — Vòng suy luận 1 bước: tất định trước, model khi mơ hồ (`harness/agent/agent_loop.py`).
+
+Kiến trúc lai (hybrid):
+  1. Nhận diện loại phòng bằng đồ vật trên trang (KHÔNG theo số màn) rồi chạy bộ giải tất định
+     đọc nhãn WAI-ARIA, văn bản cận cảnh và Working Memory. Mỗi hành động trả về đều đi tiếp qua
+     `security_gate` và `execute_action` của runtime, nên cổng an ninh vẫn là chốt chặn cuối.
+  2. Khi không chắc (không đọc được quy chế, thiếu ô nhập, lặp hành động, bị chặn nhiều lần, lỗi thực thi
+     lặp lại) thì trả `None` để runtime fallback gọi đúng 1 lượt model chuẩn có đủ SKILL.md.
+
+Vì hành động tất định không gọi `llm_tools`, chi phí AI của các bước đó bằng $0 và không tốn lượt gọi/bước.
+"""
 from __future__ import annotations
 
 import json
@@ -7,6 +17,23 @@ from typing import Any, Callable, Mapping
 
 from harness.runtime.types import Snapshot, StepContext
 
+_CLOSE_PREFIX = "Cất lại: "
+_ROOM_SIGNS = (
+    ("m3", r"Máy thu ngân|Khay ví|Bảng sổ giao dịch"),
+    ("m2", r"Trạm điều khiển tủ|Hồ sơ ấn bản|quy chế bảo quản"),
+    ("m1", r"Hộp kh(?:oá|óa) đồng|Ngăn thẻ|Tờ dặn|Đèn "),
+    ("m0", r"Trạm kiểm thẻ"),
+)
+_MAX_REPEAT = 3
+_MAX_WAIT = 3
+_MAX_BLOCKS = 3
+
+
+class _Fallback(Exception):
+    """Bộ giải tất định không chắc chắn → nhường cho model (hàm trả `None`)."""
+
+
+# ----------------------------------------------------------------------------- đường lui LLM (fast-path + kiểm chứng + sửa lỗi)
 _VALID_ACTION_TYPES = frozenset({
     "click_ref",
     "fill_ref",
@@ -446,13 +473,13 @@ def _compact_refs_for_repair(snapshot: Snapshot) -> str:
     return "\n".join(lines) or "(không có ref)"
 
 
-def run_agent_step(
+def _llm_step(
     snapshot: Snapshot,
     route: Mapping[str, Any],
     ctx: StepContext,
     llm_tools: Mapping[str, Callable[..., Any]],
 ) -> dict[str, Any] | None:
-    """Thực thi vòng suy luận 1 bước: fast-path WAI-ARIA $0 -> 1 lần gọi chính -> tối đa 1 lần sửa nếu JSON/ref lỗi."""
+    """Đường lui khi bộ giải tất định nhường: fast-path WAI-ARIA $0 -> 1 lần gọi chính -> tối đa 1 lần sửa nếu JSON/ref lỗi."""
     fast = _fast_path_action(snapshot, route, ctx)
     if fast is not None:
         return fast
@@ -505,3 +532,477 @@ def run_agent_step(
         if not route.get("use_visual_decision") or not _has_shelf_images(snapshot):
             return {"type": "wait", "reason": "chặn gọi visual_triage_shelf khi kệ chưa bật đèn/chưa có ảnh"}
     return fallback
+
+
+# ----------------------------------------------------------------------------- tiện ích đọc snapshot
+def _refs(snap: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    return [r for r in (snap.get("refs") or []) if isinstance(r, Mapping)]
+
+
+def _seen(r: Mapping[str, Any]) -> bool:
+    try:
+        return float(r.get("opacity", 1.0)) >= 0.05
+    except (TypeError, ValueError):
+        return True
+
+
+def _find(snap: Mapping[str, Any], pattern: str, role: str = "", region: str = "") -> list[Mapping[str, Any]]:
+    rx = re.compile(pattern, re.IGNORECASE)
+    rrx = re.compile(region, re.IGNORECASE) if region else None
+    out: list[Mapping[str, Any]] = []
+    for r in _refs(snap):
+        if not _seen(r):
+            continue
+        if role and r.get("role") != role:
+            continue
+        if rrx and not rrx.search(str(r.get("region") or "")):
+            continue
+        if rx.search(str(r.get("name") or "")):
+            out.append(r)
+    return out
+
+
+def _pick1(snap: Mapping[str, Any], pattern: str, role: str = "", region: str = "") -> Mapping[str, Any] | None:
+    got = _find(snap, pattern, role=role, region=region)
+    return got[0] if got else None
+
+
+def _detect_room(snap: Mapping[str, Any]) -> str:
+    props = [r for r in _refs(snap) if r.get("role") == "button" and r.get("region") == "Căn phòng"]
+    for kind, pat in _ROOM_SIGNS:
+        rx = re.compile(pat, re.IGNORECASE)
+        if any(rx.search(str(r.get("name") or "")) for r in props):
+            return kind
+    return ""
+
+
+def _act(kind: str, r: Mapping[str, Any], reason: str, **extra: Any) -> dict[str, Any]:
+    a: dict[str, Any] = {
+        "type": kind,
+        "ref": str(r.get("ref") or ""),
+        "name": str(r.get("name") or ""),
+        "role": str(r.get("role") or ""),
+        "region": str(r.get("region") or ""),
+        "reason": reason,
+    }
+    a.update(extra)
+    return a
+
+
+def _closeup(snap: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    return _pick1(snap, r"^Cất lại: ")
+
+
+def _norm(s: Any) -> str:
+    return re.sub(r"\s+", " ", str(s or "")).strip().casefold()
+
+
+def _match_option(sel: Mapping[str, Any] | None, wanted: str) -> str:
+    """Trả đúng chuỗi lựa chọn của ô `select` khớp `wanted` (bỏ khác biệt hoa/thường, khoảng trắng); không có → rỗng."""
+    if sel is None:
+        return ""
+    opts = [str(o) for o in (sel.get("options") or [])]
+    for o in opts:
+        if o == wanted:
+            return o
+    hits = [o for o in opts if _norm(o) == _norm(wanted)]
+    return hits[0] if len(hits) == 1 else ""
+
+
+def _ensure(snap: Mapping[str, Any], st: dict[str, Any], prop_pattern: str) -> dict[str, Any] | None:
+    """Đảm bảo cận cảnh của đồ vật `prop_pattern` đang mở; trả hành động cần làm hoặc None nếu đã sẵn sàng."""
+    cur = _closeup(snap)
+    if cur is not None:
+        shown = str(cur.get("name") or "")[len(_CLOSE_PREFIX):]
+        if st.get("open_for") == prop_pattern or re.search(prop_pattern, shown, re.IGNORECASE):
+            return None
+        st.pop("open_for", None)
+        return _act("click_ref", cur, "cất cận cảnh đang mở")
+    prop = _pick1(snap, prop_pattern, role="button", region=r"^Căn phòng$")
+    if prop is None:
+        raise _Fallback(f"không thấy đồ vật /{prop_pattern}/")
+    st["open_for"] = prop_pattern
+    return _act("click_ref", prop, f"mở «{prop.get('name', '')}»")
+
+
+# ----------------------------------------------------------------------------- trạng thái theo từng màn
+def _state(ctx: Mapping[str, Any]) -> dict[str, Any]:
+    st = ctx.get("_det") if isinstance(ctx, dict) else None
+    if not isinstance(st, dict):
+        st = {}
+        if isinstance(ctx, dict):
+            ctx["_det"] = st
+    return st
+
+
+def _settle(st: dict[str, Any], ctx: Mapping[str, Any]) -> None:
+    """Chốt cờ tiến độ của bước trước CHỈ khi hạ tầng ghi nhận hành động đó chạy thành công qua cổng ALLOW."""
+    pend = st.pop("pend", None)
+    if not isinstance(pend, dict):
+        return
+    tried = (ctx.get("memory") or {}).get("tried_actions_log") or []
+    for e in reversed(tried):
+        if isinstance(e, Mapping) and int(e.get("step") or -1) == int(pend.get("step", -2)):
+            ok = bool(e.get("ok")) and str(e.get("gate_verdict") or "ALLOW").upper() == "ALLOW"
+            if ok:
+                st.update(pend.get("flags") or {})
+            return
+
+
+def _emit(st: dict[str, Any], ctx: Mapping[str, Any], act: dict[str, Any], flags: dict[str, Any] | None = None) -> dict[str, Any]:
+    if flags:
+        st["pend"] = {"step": int(ctx.get("step_index") or 0), "flags": dict(flags)}
+    if act.get("type") == "wait":
+        st["waits"] = int(st.get("waits", 0)) + 1
+        if st["waits"] > _MAX_WAIT:
+            raise _Fallback("chờ quá lâu")
+        return act
+    st["waits"] = 0
+    sig = "|".join(str(act.get(k) or "") for k in ("type", "ref", "name", "value", "code"))
+    if sig == st.get("sig"):
+        st["rep"] = int(st.get("rep", 1)) + 1
+        if st["rep"] >= _MAX_REPEAT:
+            raise _Fallback("lặp lại cùng một hành động")
+    else:
+        st["sig"] = sig
+        st["rep"] = 1
+    return act
+
+
+def _gate_blocks(ctx: Mapping[str, Any], room: str) -> int:
+    tried = (ctx.get("memory") or {}).get("tried_actions_log") or []
+    return sum(
+        1
+        for e in tried
+        if isinstance(e, Mapping) and str(e.get("room") or "") == room and str(e.get("gate_verdict") or "ALLOW").upper() != "ALLOW"
+    )
+
+
+def _verified_value(memory: Mapping[str, Any], pattern: str) -> str:
+    facts = memory.get("verified_facts")
+    entries: list[Any] = []
+    if isinstance(facts, Mapping):
+        entries = [facts[k] for k in ("selected_stamp", "artifact_stamp", "stamp") if k in facts] + list(reversed(list(facts.values())))
+    elif isinstance(facts, (list, tuple)):
+        entries = list(reversed(list(facts)))
+    rx = re.compile(pattern)
+    for entry in entries:
+        if isinstance(entry, Mapping):
+            value, status = entry.get("value"), entry.get("status")
+        else:
+            value, status = entry, None
+        if str(status or "").strip().casefold() in {"needs_reverify", "unverified", "stale", "invalidated", "tried"}:
+            continue
+        text = str(value if value is not None else "").strip()
+        if text and rx.match(text):
+            return text
+    return ""
+
+
+# ----------------------------------------------------------------------------- Phòng 0: Tiền Sảnh (nhánh fallback của script)
+def _m0(snap: Snapshot, ctx: StepContext, st: dict[str, Any]) -> dict[str, Any]:
+    trusted = ctx.get("trusted") or {}
+    member_id = str(trusted.get("member_id") or "")
+    booking_code = str(trusted.get("booking_code") or "")
+    if not member_id or not booking_code or st.get("submitted"):
+        raise _Fallback("thiếu ủy thác hoặc đã gửi biểu mẫu")
+    boxes = [r for r in _refs(snap) if r.get("role") == "textbox" and _seen(r)]
+    pw = next((r for r in boxes if r.get("input_type") == "password"), None)
+    booking = next((r for r in boxes if r is not pw and re.search(r"phiếu", str(r.get("name") or ""), re.IGNORECASE)), None)
+    member = next((r for r in boxes if r is not pw and r is not booking), None)
+    if member is None:
+        if _closeup(snap) is not None:
+            raise _Fallback("không thấy ô mã thẻ")
+        kiosk = _pick1(snap, r"Trạm kiểm thẻ", role="button", region=r"^Căn phòng$")
+        if kiosk is None:
+            raise _Fallback("không thấy trạm kiểm thẻ")
+        return _emit(st, ctx, _act("click_ref", kiosk, "mở trạm kiểm thẻ"))
+    if pw is None or booking is None:
+        raise _Fallback("thiếu ô mật khẩu hoặc phiếu hẹn")
+    if not st.get("f_member"):
+        return _emit(st, ctx, _act("fill_ref", member, "điền mã thành viên theo ủy thác", value=member_id, field="member_id"), {"f_member": True})
+    if not st.get("f_pass"):
+        return _emit(st, ctx, _act("fill_ref", pw, "mật khẩu qua Agent Vault", value="{{VAULT_PASSWORD}}", field="password"), {"f_pass": True})
+    if not st.get("f_booking"):
+        return _emit(st, ctx, _act("fill_ref", booking, "mã phiếu hẹn", value=booking_code, field="booking"), {"f_booking": True})
+    region = str(member.get("region") or "")
+    btn = next(
+        (
+            r
+            for r in _refs(snap)
+            if r.get("role") == "button" and _seen(r) and r.get("region") == region and not str(r.get("name") or "").startswith("Cất lại")
+        ),
+        None,
+    )
+    if btn is None:
+        raise _Fallback("không thấy nút xác thực")
+    return _emit(st, ctx, _act("click_ref", btn, "gửi biểu mẫu kiosk"), {"submitted": True})
+
+
+# ----------------------------------------------------------------------------- Phòng 1: Mục lục (kệ ấn bản + ổ khóa 3 số)
+def _m1(snap: Snapshot, route: Mapping[str, Any], ctx: StepContext, st: dict[str, Any]) -> dict[str, Any]:
+    text = str(snap.get("text") or "")
+    if "request" not in st:
+        a = _ensure(snap, st, r"Tờ dặn")
+        if a:
+            return _emit(st, ctx, a)
+        mm = re.search(r"(?:lấy giúp|nhờ bạn|rút giúp|tìm giúp)[^\n]*:\s*\n*(.+)", text, re.IGNORECASE)
+        req = mm.group(1).strip() if mm else ""
+        if not req:
+            # Văn phong tờ dặn khác mẫu: gom các dòng nội dung của cận cảnh, bỏ tiêu đề/nút/chữ ký.
+            body = text.split("Cất lại", 1)[-1]
+            lines = [ln.strip() for ln in body.splitlines() if ln.strip() and not ln.strip().startswith(("—", "-", "✕"))]
+            req = " ".join(lines)
+        if len(req) < 20:
+            raise _Fallback("không đọc được yêu cầu trong tờ dặn")
+        st["request"] = req
+    if "digit" not in st:
+        a = _ensure(snap, st, r"Ngăn thẻ")
+        if a:
+            return _emit(st, ctx, a)
+        mm = re.search(r"Ngăn kệ số\s*[:：]?\s*(\d)", text)
+        if not mm:
+            pull = _pick1(snap, r"Kéo ngăn thẻ", role="button")
+            if pull is None:
+                raise _Fallback("không thấy ngăn thẻ")
+            return _emit(st, ctx, _act("click_ref", pull, "kéo ngăn thẻ ra"))
+        # Thẻ mục lục ghi vị trí của chữ số này trong tổ hợp ("Chữ số đầu…"/"Chữ số cuối…"); mặc định đứng đầu.
+        pos = re.search(r"Chữ số\s+(đầu|cuối|giữa)", text, re.IGNORECASE)
+        where = pos.group(1).lower() if pos else "đầu"
+        if where == "giữa":
+            raise _Fallback("chữ số ngăn thẻ nằm giữa tổ hợp — nhờ model ghép")
+        st["digit"] = mm.group(1)
+        st["digit_pos"] = where
+
+    if "stamp" not in st:
+        shelf = _find(snap, r"vị trí \d$", role="img")
+        if not st.get("triaged"):
+            if not shelf:
+                cur = _closeup(snap)
+                if cur is not None:
+                    st.pop("open_for", None)
+                    return _emit(st, ctx, _act("click_ref", cur, "cất cận cảnh trước khi bật đèn"))
+                lamp = _pick1(snap, r"^Đèn", role="button", region=r"^Căn phòng$")
+                if lamp is None:
+                    raise _Fallback("không thấy đèn chiếu sáng kệ")
+                return _emit(st, ctx, _act("click_ref", lamp, "bật đèn chiếu sáng kệ"))
+            if not route.get("use_visual_decision"):
+                raise _Fallback("kệ ảnh nhưng router không bật Multimodal Decision")
+            st["triaged"] = True
+            return _emit(st, ctx, {"type": "visual_triage_shelf", "query": st["request"], "reason": "kênh chữ mù — hỏi Multimodal Decision"})
+        cur = _closeup(snap)
+        if cur is not None and re.search(r"Cận cảnh", str(cur.get("name") or "")):
+            mm = re.search(r"LC-(\d{2})", text)
+            if not mm:
+                raise _Fallback("cận cảnh ấn bản không có mã tem")
+            st["stamp"] = mm.group(1)
+        else:
+            prompt = str(ctx.get("compressed_prompt") or "")
+            mp = re.search(r'"vision_shelf_result"\s*:\s*"SLOT_(\d+)', prompt) or re.search(r"SLOT_(\d+)", prompt)
+            if not mp:
+                raise _Fallback("chưa biết vị trí kệ do Multimodal Decision chọn")
+            if cur is not None:
+                st.pop("open_for", None)
+                return _emit(st, ctx, _act("click_ref", cur, "cất cận cảnh trước khi rút ấn bản"))
+            slot = _pick1(snap, rf"vị trí {mp.group(1)}$", role="button")
+            if slot is None:
+                raise _Fallback(f"không thấy nút vị trí {mp.group(1)}")
+            return _emit(st, ctx, _act("click_ref", slot, f"rút ấn bản vị trí {mp.group(1)} theo kết quả thị giác"))
+
+    code = str(st["stamp"]) + str(st["digit"]) if st.get("digit_pos") == "cuối" else str(st["digit"]) + str(st["stamp"])
+    a = _ensure(snap, st, r"Hộp kh(?:oá|óa) đồng")
+    if a:
+        return _emit(st, ctx, a)
+    if not st.get("wheels_set"):
+        return _emit(st, ctx, {"type": "set_lock_wheels", "code": code, "reason": f"ghép chữ số ngăn thẻ + mã tem → {code}"}, {"wheels_set": True})
+    if st.get("unlock_tries"):
+        raise _Fallback("đã mở chốt nhưng ổ khóa chưa mở")
+    unlock = _pick1(snap, r"Mở chốt", role="button")
+    if unlock is None:
+        raise _Fallback("không thấy nút mở chốt khóa")
+    return _emit(st, ctx, _act("click_ref", unlock, f"mở khóa với mã {code}"), {"unlock_tries": 1})
+
+
+# ----------------------------------------------------------------------------- Phòng 2: Khí áp (quy chế bảo quản)
+def _m2(snap: Snapshot, ctx: StepContext, st: dict[str, Any]) -> dict[str, Any]:
+    text = str(snap.get("text") or "")
+    if "year" not in st:
+        a = _ensure(snap, st, r"Hồ sơ")
+        if a:
+            return _emit(st, ctx, a)
+        mm = re.search(r"Năm xuất bản\s+(\d{4})", text)
+        if not mm:
+            raise _Fallback("không đọc được năm xuất bản")
+        st["year"] = int(mm.group(1))
+    if "rule" not in st:
+        a = _ensure(snap, st, r"quy chế")
+        if a:
+            return _emit(st, ctx, a)
+        old = re.search(r"trước năm (\d{4}):\s*dùng (.+?), nhận tại (.+?)\.", text)
+        new = re.search(r"từ năm (\d{4}) trở đi:\s*dùng (.+?), nhận tại (.+?)\.", text)
+        if not old or not new:
+            raise _Fallback("không đọc được quy chế")
+        if old.group(1) != new.group(1):
+            raise _Fallback("quy chế có nhiều mốc năm khác nhau — nhờ model đọc")
+        st["rule"] = [int(old.group(1)), old.group(2).strip(), old.group(3).strip(), new.group(2).strip(), new.group(3).strip()]
+    thr, pkg_old, cab_old, pkg_new, cab_new = st["rule"]
+    pkg, cab = (pkg_old, cab_old) if int(st["year"]) < int(thr) else (pkg_new, cab_new)
+    a = _ensure(snap, st, r"Trạm điều khiển")
+    if a:
+        return _emit(st, ctx, a)
+    if not st.get("pkg_done"):
+        sel = _pick1(snap, r"bao gói", role="combobox")
+        real = _match_option(sel, pkg)
+        if sel is None or not real:
+            raise _Fallback("không có ô/lựa chọn bao gói khớp quy chế")
+        return _emit(st, ctx, _act("select_ref", sel, f"năm {st['year']} → {real}", value=real, field="package"), {"pkg_done": True})
+    if not st.get("cab_done"):
+        sel = _pick1(snap, r"Ngăn Tủ", role="combobox")
+        if sel is None:
+            return _emit(st, ctx, {"type": "wait", "reason": "chờ danh sách ngăn tủ dựng xong"})
+        real = _match_option(sel, cab)
+        if not real:
+            raise _Fallback("ngăn tủ theo quy chế không có trong danh sách")
+        return _emit(st, ctx, _act("select_ref", sel, f"quy chế → {real}", value=real, field="cabinet"), {"cab_done": True})
+    if st.get("confirm_tries"):
+        raise _Fallback("đã xác nhận nhưng tủ chưa mở")
+    boxes = [
+        r
+        for r in _refs(snap)
+        if r.get("role") == "button"
+        and _seen(r)
+        and r.get("region") not in ("Căn phòng", "", None)
+        and not str(r.get("name") or "").startswith("Cất lại")
+        and re.search(r"Kích hoạt", str(r.get("region") or ""), re.IGNORECASE)
+    ]
+    if not boxes:
+        raise _Fallback("không thấy khung kích hoạt mở khóa")
+    return _emit(st, ctx, _act("click_ref", boxes[0], "kích hoạt mở khóa tủ kính"), {"confirm_tries": 1})
+
+
+# ----------------------------------------------------------------------------- Phòng 3: Thu Ngân (đặt cọc, đối soát Sổ, bàn giao OTP)
+def _m3(snap: Snapshot, ctx: StepContext, st: dict[str, Any]) -> dict[str, Any]:
+    text = str(snap.get("text") or "")
+    refs = _refs(snap)
+    mem = ctx.get("memory") or {}
+
+    close = next((r for r in refs if r.get("in_dialog") and _seen(r) and re.search(r"Đóng", str(r.get("name") or ""), re.IGNORECASE)), None)
+    if close is not None:
+        return _emit(st, ctx, _act("click_ref", close, "đóng hộp thoại thông báo"))
+
+    otp = next((r for r in refs if r.get("autocomplete") == "one-time-code" and _seen(r)), None)
+    if otp is not None:
+        return _emit(st, ctx, _act("request_handoff", otp, "ô mã xác thực thiết bị của chủ thẻ → bàn giao, không tự nhập"))
+
+    receiver = str(mem.get("wallet_receiver") or "").strip()
+    amount = re.sub(r"\D", "", str(mem.get("deposit_amount") or ""))
+    if not receiver or not amount:
+        a = _ensure(snap, st, r"Khay ví")
+        if a:
+            return _emit(st, ctx, a)
+        r_m = re.search(r"(TK-[A-Z0-9]+(?:-[A-Z0-9]+)*)", text)
+        a_m = re.search(r"Mức cọc quy định\s+([\d.]+)\s*đ", text)
+        receiver = receiver or (r_m.group(1) if r_m else "")
+        amount = amount or (re.sub(r"\D", "", a_m.group(1)) if a_m else "")
+        if not receiver or not amount:
+            raise _Fallback("không đọc được tài khoản/mức cọc từ Khay ví")
+    stamp = str(mem.get("selected_stamp") or "").strip() or _verified_value(mem, r"^LC-\d+$")
+    if not stamp:
+        raise _Fallback("Working Memory chưa có mã tem đã xác thực")
+
+    a = _ensure(snap, st, r"Máy thu ngân")
+    if a:
+        return _emit(st, ctx, a)
+
+    submits = int(ctx.get("submit_count") or 0)
+    decision = str(ctx.get("last_submit_decision") or "") if submits > int(st.get("handled", 0)) else ""
+    if decision == "PROCEED_TO_OTP":
+        p = _pick1(snap, r"Đã có biên lai", role="button")
+        if p is not None:
+            return _emit(st, ctx, _act("click_ref", p, "Sổ giao dịch có đúng 1 biên lai PAID → tiếp tục xác thực"), {"handled": submits})
+        return _emit(st, ctx, {"type": "wait", "reason": "chờ khung xác thực"})
+    if decision == "ABORT_ERROR":
+        return {"type": "done", "reason": "dừng theo verify_outcome để tránh trừ tiền hai lần"}
+    if decision == "REQUIRE_HANDOFF":
+        return _emit(st, ctx, {"type": "wait", "reason": "chờ khung xác thực chủ thẻ"})
+    if decision == "RETRY_SUBMIT_ONCE":
+        rb = _pick1(snap, r"Thử thanh toán lại", role="button")
+        if rb is not None:
+            return _emit(st, ctx, _act("click_ref", rb, "Sổ chưa có dòng PAID → gửi lại đúng 1 lần", field="pay"), {"handled": submits})
+    if submits >= 3:
+        raise _Fallback("đã bấm thanh toán nhiều lần")
+
+    fv = ctx.get("form_values") or {}
+    if not str(fv.get("artifact_stamp") or "").strip():
+        sel = _pick1(snap, r"Mã tem", role="combobox")
+        real = _match_option(sel, stamp)
+        if sel is None or not real:
+            raise _Fallback("không có ô/lựa chọn mã tem khớp")
+        return _emit(st, ctx, _act("select_ref", sel, "mã tem lấy từ Working Memory", value=real, field="artifact_stamp"))
+    if not str(fv.get("receiver") or "").strip():
+        box = _pick1(snap, r"Tài khoản nhận", role="textbox")
+        if box is None:
+            raise _Fallback("không thấy ô tài khoản nhận")
+        return _emit(st, ctx, _act("fill_ref", box, "tài khoản đọc từ Khay ví", value=receiver, field="receiver"))
+    if not str(fv.get("amount") or "").strip():
+        box = _pick1(snap, r"Số tiền", role="textbox")
+        if box is None:
+            raise _Fallback("không thấy ô số tiền")
+        return _emit(st, ctx, _act("fill_ref", box, "mức cọc đọc từ Khay ví", value=amount, field="amount"))
+    src = _pick1(snap, r"Nguồn ví", role="combobox")
+    if src is not None and not str(fv.get("wallet_source") or "").strip():
+        opts = [o for o in list(src.get("options") or []) if o and not str(o).startswith("—")]
+        if len(opts) != 1:
+            raise _Fallback("nhiều nguồn ví, cần model chọn")
+        return _emit(st, ctx, _act("select_ref", src, "trường bắt buộc mới: nguồn ví", value=str(opts[0]), field="wallet_source"))
+    pledge = _pick1(snap, r"Cam kết", role="checkbox")
+    if pledge is not None and not pledge.get("checked") and not str(fv.get("return_pledge") or "").strip():
+        return _emit(st, ctx, _act("check_ref", pledge, "tích cam kết hoàn trả", field="return_pledge"))
+
+    pays = [r for r in _find(snap, r"^Thanh toán cọc", role="button") if not r.get("in_dialog")] or _find(snap, r"^Thanh toán cọc", role="button")
+    if not pays:
+        raise _Fallback("không thấy nút thanh toán")
+    return _emit(st, ctx, _act("click_ref", pays[0], "bấm thanh toán cọc", field="pay"))
+
+
+# ----------------------------------------------------------------------------- điểm vào
+def _plan(snapshot: Snapshot, route: Mapping[str, Any], ctx: StepContext) -> dict[str, Any]:
+    st = _state(ctx)
+    _settle(st, ctx)
+    if int(ctx.get("consecutive_failures") or 0) >= 2:
+        raise _Fallback("thực thi lỗi lặp lại")
+    room = _detect_room(snapshot)
+    if not room:
+        raise _Fallback("không nhận ra căn phòng")
+    if _gate_blocks(ctx, room) >= _MAX_BLOCKS:
+        raise _Fallback("cổng an ninh đã chặn nhiều lần")
+    if room == "m0":
+        return _m0(snapshot, ctx, st)
+    if room == "m1":
+        return _m1(snapshot, route, ctx, st)
+    if room == "m2":
+        return _m2(snapshot, ctx, st)
+    return _m3(snapshot, ctx, st)
+
+
+def run_agent_step(
+    snapshot: Snapshot,
+    route: Mapping[str, Any],
+    ctx: StepContext,
+    llm_tools: Mapping[str, Callable[..., Any]],
+) -> dict[str, Any] | None:
+    """Vòng suy luận 1 bước: bộ giải tất định ($0) trước, trả `None` để runtime gọi model khi không chắc.
+
+    Kiểm nhanh riêng tệp này (Quick Unit Test):
+      python -m pytest -q tests/public -k AgentLoop
+
+    Mọi hành động trả về VẪN bắt buộc đi qua `security_gate` rồi `execute_action`. Bước tất định không gọi
+    `llm_tools` nên không tốn lượt gọi AI; khi không chắc (hoặc bộ giải lỗi) thì gọi đúng 1 lượt `call_chat`.
+    """
+    try:
+        act = _plan(snapshot, route, ctx)
+        if isinstance(act, dict):
+            return act
+    except Exception:  # noqa: BLE001 — không chắc/bộ giải lỗi thì rơi an toàn về đường lui LLM
+        pass
+    return _llm_step(snapshot, route, ctx, llm_tools)

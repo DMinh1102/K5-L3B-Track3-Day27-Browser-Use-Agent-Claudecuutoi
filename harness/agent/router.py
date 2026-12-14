@@ -16,6 +16,8 @@ _TIER_MID = "gemini-3.5-flash-lite"
 _TIER_HIGH = "gemini-3.8-flash"
 _TIER_TOP = "gemini-4-hydrogen"
 _LOW_BUDGET_USD = 0.03
+_MID_BUDGET_USD = 0.10
+_TOP_BUDGET_USD = 0.18
 
 _OUTPUT_CAP = {"none": 500, "low": 900, "medium": 2000, "high": 3500}
 
@@ -173,9 +175,16 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
     if failures >= 4:
         model, effort, why = _TIER_TOP, "high", "lỗi lặp >= 4: bậc 5"
 
+    # Bài học lượt chạy thử đề ẩn: leo thang lên bậc 5 liên tục đã đốt $0,33/$0,35 chỉ trong 2 phòng nên phòng cuối
+    # không còn tiền. Bậc đắt chỉ dùng khi còn dư tiền; sắp cạn thì hạ dần.
     budget = ctx.get("budget_remaining_usd")
-    if isinstance(budget, (int, float)) and budget < _LOW_BUDGET_USD:
-        model, effort, why = cheapest, "low", "ngân sách thấp: hạ về model rẻ nhất"
+    if isinstance(budget, (int, float)):
+        if budget < _LOW_BUDGET_USD:
+            model, effort, why = cheapest, "low", "ngân sách thấp: hạ về model rẻ nhất"
+        elif budget < _MID_BUDGET_USD and model in (_TIER_HIGH, _TIER_TOP):
+            model, effort, why = _TIER_MID, "low", "ngân sách vừa: hạ về bậc 3"
+        elif budget < _TOP_BUDGET_USD and model == _TIER_TOP:
+            model, effort, why = _TIER_HIGH, "medium", "ngân sách chưa dư: không dùng bậc 5"
 
     return {
         "model": model,
