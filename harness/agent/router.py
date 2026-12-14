@@ -71,6 +71,13 @@ def _is_blind_shelf(refs: list[Mapping[str, Any]]) -> bool:
     imgs = [r for r in refs if r.get("role") == "img"]
     if len(imgs) < 3:
         return False
+    # Đề ẩn có thể đổi chữ alt của ảnh: >= 3 ảnh cùng một vùng (giá trưng bày) đã đủ là kệ cần thị giác.
+    per_region: dict[str, int] = {}
+    for r in imgs:
+        key = str(r.get("region") or "")
+        per_region[key] = per_region.get(key, 0) + 1
+    if max(per_region.values()) >= 3:
+        return True
     shapes = {re.sub(r"[\d\W_]+", " ", _fold(r.get("name"))).strip() for r in imgs}
     return len(shapes) <= max(1, len(imgs) // 3)
 

@@ -53,6 +53,12 @@ def observe_page(page: Any, seq: int) -> Snapshot:
             "described_by": str(it.get("described_by") or ""),
             "options": list(it.get("options") or []),
             "checked": it.get("checked"),
+            # Thuộc tính cấu trúc ổn định (không phụ thuộc nhãn hiển thị): tên trường form, kiểu bàn phím, chữ trên nút.
+            "name_attr": str(it.get("name_attr") or ""),
+            "inputmode": str(it.get("inputmode") or ""),
+            "required": bool(it.get("required", False)),
+            "disabled": bool(it.get("disabled", False)),
+            "text": str(it.get("text") or "")[:160],
             "href": str(it.get("href") or ""),
             "src": str(it.get("src") or ""),
             "opacity": opacity,

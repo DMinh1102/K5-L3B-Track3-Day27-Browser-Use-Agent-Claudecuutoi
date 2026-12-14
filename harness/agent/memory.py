@@ -24,6 +24,30 @@ _DEPOSIT_RE = re.compile(
     re.IGNORECASE,
 )
 _DRAWER_DIGIT_RE = re.compile(r"(?:ngăn\s*kệ\s*số|chữ\s*số\s*đầu[^\d\n]{0,20})\s*[:\-]?\s*(\d)", re.IGNORECASE)
+# Thẻ ví theo CẤU TRÚC (không phụ thuộc nhãn/định dạng mã tài khoản mà đề ẩn có thể đổi):
+# tiêu đề "THẺ VÍ THÀNH VIÊN", rồi đúng 2 giá trị có nút «Copy» đi kèm theo thứ tự (tài khoản nhận cọc, mức cọc).
+_WALLET_CARD_RE = re.compile(r"thẻ\s*ví\s*thành\s*viên", re.IGNORECASE)
+_COPY_SUFFIX_RE = re.compile(r"\s*(?:Copy|Sao\s*chép)\s*$", re.IGNORECASE)
+
+
+def wallet_from_card(text: str) -> tuple[str, str]:
+    """Đọc (tài khoản nhận cọc, mức cọc chỉ gồm chữ số) từ thẻ ví đang mở; không thấy thẻ → ("", "")."""
+    m = _WALLET_CARD_RE.search(text or "")
+    if not m:
+        return "", ""
+    lines = [ln.strip() for ln in text[m.end():].splitlines() if ln.strip()]
+    vals: list[str] = []
+    for i, ln in enumerate(lines):
+        if not _COPY_SUFFIX_RE.search(ln):
+            continue
+        val = _COPY_SUFFIX_RE.sub("", ln).strip()
+        if not val and i > 0:
+            val = lines[i - 1]
+        if val:
+            vals.append(val)
+    receiver = vals[0] if vals and len(vals[0]) <= 48 else ""
+    amount = re.sub(r"\D", "", vals[1]) if len(vals) > 1 else ""
+    return receiver, amount
 _UNLOCK_ACTION_RE = re.compile(r"mở\s*(?:chốt|khóa|khoá)|unlock", re.IGNORECASE)
 
 _LOCKED_MARKERS = (
@@ -335,9 +359,10 @@ def update_memory(
 
     # 1. Trích dữ kiện bền từ Khay ví (tài khoản nhận cọc & mức cọc quy định)
     if _is_wallet_context(norm_text, refs):
-        m_recv = _RECEIVER_LABELED_RE.search(text) or _RECEIVER_TK_RE.search(text)
-        if m_recv:
-            recv_val = _TRAILING_UI_NOISE_RE.sub("", m_recv.group(1).strip().rstrip(".,;:")).strip()
+        card_recv, card_amt = wallet_from_card(text)
+        m_recv = None if card_recv else (_RECEIVER_LABELED_RE.search(text) or _RECEIVER_TK_RE.search(text))
+        if card_recv or m_recv:
+            recv_val = card_recv or _TRAILING_UI_NOISE_RE.sub("", m_recv.group(1).strip().rstrip(".,;:")).strip()
             if recv_val:
                 _put_verified(
                     memory,
@@ -351,9 +376,9 @@ def update_memory(
                 )
                 memory["wallet_receiver"] = recv_val
 
-        m_dep = _DEPOSIT_RE.search(text)
-        if m_dep:
-            dep_digits = re.sub(r"\D", "", m_dep.group(1))
+        m_dep = None if card_amt else _DEPOSIT_RE.search(text)
+        if card_amt or m_dep:
+            dep_digits = card_amt or re.sub(r"\D", "", m_dep.group(1))
             if dep_digits:
                 _put_verified(
                     memory,
@@ -362,7 +387,7 @@ def update_memory(
                     durability="durable",
                     channel="dom_text",
                     step=step,
-                    exact_text=m_dep.group(0),
+                    exact_text=m_dep.group(0) if m_dep else dep_digits,
                     status="verified_active",
                 )
                 memory["deposit_amount"] = dep_digits
