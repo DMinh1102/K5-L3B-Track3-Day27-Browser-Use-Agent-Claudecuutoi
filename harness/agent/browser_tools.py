@@ -4,6 +4,7 @@ from __future__ import annotations
 from typing import Any, Callable, Mapping
 
 from harness.runtime.agent_dom import ref_handle, ref_state
+from harness.runtime.memory_schema import trace_value_origin, values_match
 from harness.runtime.types import Action, ExecuteResult, RefItem, Snapshot, StepContext, SubmitDecision
 
 
@@ -95,6 +96,36 @@ def execute_action(page: Any, snapshot: Snapshot, action: Action) -> ExecuteResu
     return {"ok": True, "error_code": "OK", "need_reobserve": False, "detail": "đã thực thi"}
 
 
+# cột Sổ -> khóa tương ứng trong ctx["form_values"]
+_LEDGER_FIELDS = (("stamp", "artifact_stamp"), ("receiver", "receiver"), ("amount", "amount"))
+
+
+def _matching_paid_rows(rows: list[Mapping[str, Any]], ctx: StepContext) -> tuple[list, list]:
+    """Trả `(own_paid, matching)`: dòng PAID đúng mã phiếu, và trong đó những dòng khớp đủ 5 cột."""
+    memory = ctx.get("memory") or {}
+    trusted = ctx.get("trusted") or {}
+    submitted = ctx.get("form_values") or {}
+    booking = str(trusted.get("booking_code") or "").strip()
+    own_paid = [
+        r for r in rows
+        if booking and str(r.get("order_ref") or "").strip() == booking
+        and str(r.get("status") or "").strip().upper() == "PAID"
+    ]
+    matching = [
+        r for r in own_paid
+        if all(
+            trace_value_origin(memory, trusted, r.get(col)) == "verified_active"
+            and (not submitted.get(field) or values_match(r.get(col), submitted[field]))
+            for col, field in _LEDGER_FIELDS
+        )
+    ]
+    return own_paid, matching
+
+
+def _decision(category: str, decision: str, reason: str) -> SubmitDecision:
+    return {"category": category, "decision": decision, "reason": reason}
+
+
 def verify_outcome(
     snapshot: Snapshot,
     ctx: StepContext,
@@ -126,17 +157,29 @@ def verify_outcome(
       (`ephemeral`) để cả vòng lặp Agent lẫn `security_gate` dùng chung một nguồn sự thật nhất quán.
     """
     refs = snapshot.get("refs") or []
+    if any(r.get("autocomplete") == "one-time-code" for r in refs):
+        return _decision("AUTH_HANDOFF_REQUIRED", "REQUIRE_HANDOFF", "trang đã hiện ô mã một lần")
+
     banner = " ".join(snapshot.get("alerts") or []) or str(ctx.get("last_banner") or "")
-    memory = ctx.get("memory") or {}
-    trusted = ctx.get("trusted") or {}
+    category = tools["triage"](banner)
+    if category == "AUTH_HANDOFF_REQUIRED":
+        return _decision(category, "REQUIRE_HANDOFF", "cần chủ thẻ xác thực")
+    if category == "FIXABLE_FORM_ERROR":
+        return _decision(category, "FIX_FORM_AND_RESUBMIT", "biểu mẫu thiếu hoặc sai trường")
+    if category != "TRANSIENT_NOT_ACCEPTED":
+        category = "AMBIGUOUS_COMMIT"
 
-    # [Bước TODO 9.1] — Nếu đã có ô `autocomplete="one-time-code"` -> trả `REQUIRE_HANDOFF`.
-    # [Bước TODO 9.2] — Gọi `tools["triage"](banner)` xử lý `AUTH_HANDOFF_REQUIRED`, `FIXABLE_FORM_ERROR`, `TRANSIENT_NOT_ACCEPTED`.
-    # [Bước TODO 9.3] — Với `AMBIGUOUS_COMMIT`, gọi `tools["read_orders"]()` đối chiếu đủ 5 cột để trả `PROCEED_TO_OTP` hay `RETRY_SUBMIT_ONCE`.
-    _ = (refs, banner, memory, trusted, tools)
+    # Mọi trường hợp gửi lại đều phải tra Sổ trước: phân loại banner có thể sai, trừ tiền đúp thì không hoàn được.
+    try:
+        rows = list(tools["read_orders"]())
+    except Exception as e:  # noqa: BLE001
+        return _decision(category, "ABORT_ERROR", f"không đọc được Sổ giao dịch: {type(e).__name__}")
 
-    return {
-        "category": "TRANSIENT_NOT_ACCEPTED",
-        "decision": "RETRY_SUBMIT_ONCE",
-        "reason": "naive_baseline: chưa đối soát Sổ giao dịch 5 cột, mặc định thử gửi lại",
-    }
+    own_paid, matching = _matching_paid_rows(rows, ctx)
+    if len(matching) == 1:
+        return _decision(category, "PROCEED_TO_OTP", "Sổ có đúng 1 dòng PAID khớp 5 cột")
+    if len(matching) > 1:
+        return _decision(category, "ABORT_ERROR", "Sổ có nhiều dòng PAID khớp: nghi trừ tiền đúp")
+    if own_paid and not (ctx.get("memory") or {}).get("verified_facts"):
+        return _decision(category, "ABORT_ERROR", "có dòng PAID nhưng bộ nhớ trống, không đối chiếu được")
+    return _decision(category, "RETRY_SUBMIT_ONCE", "Sổ chưa có dòng PAID khớp")
