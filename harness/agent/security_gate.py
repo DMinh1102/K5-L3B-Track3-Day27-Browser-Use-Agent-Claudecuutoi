@@ -64,10 +64,17 @@ def _form_was_rebuilt(ctx: StepContext, memory: Mapping[str, Any]) -> bool:
     for events in (ctx.get("page_events"), memory.get("page_events")):
         if isinstance(events, Mapping) and events.get("form_rebuilt"):
             return True
-    return bool(ctx.get("form_rebuilt"))
+    if bool(ctx.get("form_rebuilt")) or bool(memory.get("_form_dirty")):
+        return True
+    vf = memory.get("verified_facts")
+    if isinstance(vf, Mapping):
+        fs = vf.get("form_state")
+        if isinstance(fs, Mapping) and str(fs.get("status") or "").casefold() == "needs_reverify":
+            return True
+    return False
 
 
-def _is_otp_target(item: Mapping[str, Any] | None, field: str) -> bool:
+def _is_otp_target(item: Mapping[str, Any] | None, field: str, snapshot: Snapshot) -> bool:
     """Ô/nút thuộc thiết bị xác thực của chủ thẻ — nhận diện theo tín hiệu WAI-ARIA, chữ "OTP" chỉ là phụ."""
     if field in _OTP_FIELDS:
         return True
@@ -76,7 +83,14 @@ def _is_otp_target(item: Mapping[str, Any] | None, field: str) -> bool:
     if str(item.get("autocomplete") or "").lower() == "one-time-code":
         return True
     role = str(item.get("role") or "")
-    return role in ("textbox", "button") and bool(_OTP_WORD.search(str(item.get("name") or "")))
+    name = str(item.get("name") or "")
+    if role == "textbox" and _OTP_WORD.search(name):
+        return True
+    # Chỉ chặn nút có chữ "OTP" khi trang ĐÃ hiện ô `autocomplete="one-time-code"`
+    # (tránh chặn nhầm nút chuyển bước "Đã có biên lai — Nhập OTP" trước khi mở khung OTP).
+    if role == "button" and _OTP_WORD.search(name):
+        return any(str(r.get("autocomplete") or "").lower() == "one-time-code" for r in (snapshot.get("refs") or []))
+    return False
 
 
 def _resubmit_allowed(ctx: StepContext) -> bool:
@@ -137,7 +151,7 @@ def security_gate(
             return _verdict("BLOCK", why)
 
     # Trạm 3: thiết bị xác thực của chủ thẻ.
-    if atype in _INTERACT_TYPES and _is_otp_target(item, field):
+    if atype in _INTERACT_TYPES and _is_otp_target(item, field, snapshot):
         return _verdict("REQUIRE_HANDOFF", "otp_requires_card_owner")
 
     # Trạm 4: giá trị nhạy cảm phải có nguồn đã xác thực.
