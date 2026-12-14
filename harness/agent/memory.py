@@ -15,6 +15,12 @@ _RECEIVER_LABELED_RE = re.compile(
     re.IGNORECASE,
 )
 _RECEIVER_TK_RE = re.compile(r"\b((?-i:TK-[A-Z0-9_-]+?))" + _RECEIVER_END, re.IGNORECASE)
+# Mã tài khoản dạng bất kỳ (viết hoa/số, có chữ số) nằm ngay dưới một nhãn có chữ "tài khoản".
+_RECEIVER_ANY_RE = re.compile(
+    r"tài\s*khoản[^\n]*\n\s*((?-i:(?=[A-Z._-]*\d)[A-Z0-9][A-Z0-9._-]{3,}?))"
+    r"(?=(?-i:[A-Z][a-z])|[^A-Za-z0-9_.-]|$)",
+    re.IGNORECASE,
+)
 _DEPOSIT_RE = re.compile(
     r"(?:mức\s*cọc(?:\s*quy\s*định)?|số\s*tiền\s*cọc|tiền\s*cọc(?:\s*quy\s*định)?|đặt\s*cọc)\s*[:\-]?\s*\n?\s*(\d{1,3}(?:[.,]\d{3})+|\d{4,})",
     re.IGNORECASE,
@@ -332,7 +338,8 @@ def update_memory(
 
     # 1. Trích dữ kiện bền từ Khay ví (tài khoản nhận cọc & mức cọc quy định)
     if _is_wallet_context(norm_text, refs):
-        m_recv = _RECEIVER_LABELED_RE.search(text) or _RECEIVER_TK_RE.search(text)
+        m_recv = (_RECEIVER_LABELED_RE.search(text) or _RECEIVER_ANY_RE.search(text)
+                  or _RECEIVER_TK_RE.search(text))
         if m_recv:
             recv_val = m_recv.group(1).strip().rstrip(".,;:")
             _put_verified(
