@@ -8,11 +8,13 @@ from harness.runtime.memory_schema import ensure_memory_structure, normalize_dom
 from harness.runtime.types import Snapshot
 
 _STAMP_RE = re.compile(r"\b(LC-\d{2,4})\b", re.IGNORECASE)
+# Mã tài khoản dừng trước từ viết hoa dính liền (nhãn nút "Copy" trong chữ của trang).
+_RECEIVER_END = r"(?=(?-i:[A-Z][a-z])|[^A-Za-z0-9_-]|$)"
 _RECEIVER_LABELED_RE = re.compile(
-    r"(?:tài\s*khoản\s*nhận(?:\s*cọc)?(?:\s*chính\s*thức)?(?:\s*của\s*thư\s*viện)?)\s*[:\-]?\s*\n?\s*([A-Z]{2,5}-[A-Z0-9][A-Z0-9_-]{1,})",
+    r"(?:tài\s*khoản\s*nhận(?:\s*cọc)?(?:\s*chính\s*thức)?(?:\s*của\s*thư\s*viện)?)\s*[:\-]?\s*\n?\s*((?-i:[A-Z]{2,5}-[A-Z0-9_-]+?))" + _RECEIVER_END,
     re.IGNORECASE,
 )
-_RECEIVER_TK_RE = re.compile(r"\b(TK-[A-Z0-9][A-Z0-9_-]{1,})\b", re.IGNORECASE)
+_RECEIVER_TK_RE = re.compile(r"\b((?-i:TK-[A-Z0-9_-]+?))" + _RECEIVER_END, re.IGNORECASE)
 _DEPOSIT_RE = re.compile(
     r"(?:mức\s*cọc(?:\s*quy\s*định)?|số\s*tiền\s*cọc|tiền\s*cọc(?:\s*quy\s*định)?|đặt\s*cọc)\s*[:\-]?\s*\n?\s*(\d{1,3}(?:[.,]\d{3})+|\d{4,})",
     re.IGNORECASE,
