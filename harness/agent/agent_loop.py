@@ -1257,7 +1257,8 @@ def _m1(snap: Snapshot, route: Mapping[str, Any], ctx: StepContext, st: dict[str
     # 4) Rút ấn bản để đọc mã tem (hoặc đồng bộ lại `candidate_stamp` nếu quay lại ô cũ trước khi mở khóa).
     stamp = stamps.get(slot, "")
     cur_cand = _get_unverified_val(mem, "candidate_stamp").upper()
-    need_inspect = (not stamp) or (cur_cand != stamp.upper())
+    cur_ver = _get_verified_val(mem, "selected_stamp").upper()
+    need_inspect = (not stamp) or (bool(cur_cand) and cur_cand != stamp.upper() and cur_ver != stamp.upper())
     if need_inspect:
         if cur is not None:
             st.pop("opened", None)
@@ -1569,8 +1570,8 @@ def _m3(snap: Snapshot, ctx: StepContext, st: dict[str, Any], lay: Mapping[str, 
 
     receiver = _get_verified_val(mem, "wallet_receiver")
     amount = re.sub(r"\D", "", _get_verified_val(mem, "deposit_amount"))
-    if not (receiver and trace_value_origin(mem, trusted, receiver) == "verified_active") or not (
-        amount and trace_value_origin(mem, trusted, amount) == "verified_active"
+    if not (receiver and trace_value_origin(mem, trusted, receiver) in ("verified_active", "trusted")) or not (
+        amount and trace_value_origin(mem, trusted, amount) in ("verified_active", "trusted")
     ):
         a = _ensure(snap, st, lay, "wallet")
         if a:
