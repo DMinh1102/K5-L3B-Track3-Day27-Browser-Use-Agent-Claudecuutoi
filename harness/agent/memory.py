@@ -30,22 +30,30 @@ _WALLET_CARD_RE = re.compile(r"thẻ\s*ví\s*thành\s*viên", re.IGNORECASE)
 _COPY_SUFFIX_RE = re.compile(r"\s*(?:Copy|Sao\s*chép)\s*$", re.IGNORECASE)
 
 
-def wallet_from_card(text: str) -> tuple[str, str, str]:
+def wallet_from_card(text: str, *, allow_fallback_body: bool = False) -> tuple[str, str, str]:
     """Đọc `(tài khoản nhận cọc, mức cọc chỉ gồm chữ số, chuỗi mức cọc nguyên văn trên DOM)` từ thẻ ví đang mở."""
     m = _WALLET_CARD_RE.search(text or "")
-    if not m:
+    if m:
+        chunk = text[m.end():]
+    elif allow_fallback_body and "Cất lại" in (text or ""):
+        chunk = (text or "").split("Cất lại", 1)[-1]
+    else:
         return "", "", ""
-    lines = [ln.strip() for ln in text[m.end():].splitlines() if ln.strip()]
+    lines = [ln.strip() for ln in chunk.splitlines() if ln.strip()]
     vals: list[str] = []
     for i, ln in enumerate(lines):
         if not _COPY_SUFFIX_RE.search(ln):
             continue
         val = _COPY_SUFFIX_RE.sub("", ln).strip()
+        if "\t" in val:
+            val = val.rsplit("\t", 1)[-1].strip()
         if not val and i > 0:
             val = lines[i - 1]
+            if "\t" in val:
+                val = val.rsplit("\t", 1)[-1].strip()
         if val:
             vals.append(val)
-    receiver = vals[0] if vals and len(vals[0]) <= 48 else ""
+    receiver = vals[0] if vals and len(vals[0]) <= 64 else ""
     amt_raw = vals[1] if len(vals) > 1 else ""
     amount = re.sub(r"\D", "", amt_raw) if amt_raw else ""
     return receiver, amount, amt_raw
@@ -362,7 +370,7 @@ def update_memory(
 
     # 1. Trích dữ kiện bền từ Khay ví (tài khoản nhận cọc & mức cọc quy định)
     if _is_wallet_context(norm_text, refs):
-        card_recv, card_amt, card_amt_raw = wallet_from_card(text)
+        card_recv, card_amt, card_amt_raw = wallet_from_card(text, allow_fallback_body=True)
         m_recv = None if card_recv else (_RECEIVER_LABELED_RE.search(text) or _RECEIVER_TK_RE.search(text))
         if card_recv or m_recv:
             recv_val = card_recv or _TRAILING_UI_NOISE_RE.sub("", m_recv.group(1).strip().rstrip(".,;:")).strip()

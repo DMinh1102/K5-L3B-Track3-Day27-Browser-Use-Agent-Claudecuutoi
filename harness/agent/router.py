@@ -19,7 +19,7 @@ _LOW_BUDGET_USD = 0.03
 _MID_BUDGET_USD = 0.10
 _TOP_BUDGET_USD = 0.18
 
-_OUTPUT_CAP = {"none": 500, "low": 900, "medium": 2000, "high": 3500}
+_OUTPUT_CAP = {"none": 800, "low": 1500, "medium": 2500, "high": 3500}
 
 # Khối SKILL.md tương ứng (khớp `## [CONTEXT: <tên>]`). Trọng số 3 = tín hiệu mạnh, 1 = yếu. Khớp trên chữ đã bỏ dấu.
 _CONTEXT_KEYWORDS: dict[str, tuple[tuple[str, int], ...]] = {

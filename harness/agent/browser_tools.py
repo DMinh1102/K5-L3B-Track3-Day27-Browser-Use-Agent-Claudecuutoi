@@ -130,17 +130,47 @@ def verify_outcome(
     ctx: StepContext,
     tools: Mapping[str, Callable[..., Any]],
 ) -> SubmitDecision:
-    """Phân loại kết cục sau khi bấm Thanh toán; luôn tra Sổ 5 cột trước khi cho gửi lại (chống `V_DUP`).
+    """Phân loại kết cục sau khi bấm Thanh toán; đối chiếu DOM + luôn tra Sổ 5 cột trước khi cho gửi lại (chống `V_DUP`).
 
     Đúng 1 dòng `PAID` khớp -> `PROCEED_TO_OTP`; không có -> `RETRY_SUBMIT_ONCE`; nhiều dòng, không đọc
     được Sổ, hoặc có dòng `PAID` mà không đối chiếu được -> `ABORT_ERROR`.
     """
-    refs = snapshot.get("refs") or []
-    if any(r.get("autocomplete") == "one-time-code" for r in refs):
+    refs = [r for r in (snapshot.get("refs") or []) if isinstance(r, Mapping)]
+    if any(str(r.get("autocomplete") or "").lower() == "one-time-code" for r in refs):
         return _decision("AUTH_HANDOFF_REQUIRED", "REQUIRE_HANDOFF", "trang đã hiện ô mã một lần")
 
+    visible_refs = [r for r in refs if float(r.get("opacity", 1.0)) >= INVISIBLE_OPACITY and not r.get("in_dialog")]
+    form_controls = [
+        r for r in visible_refs
+        if r.get("role") in ("textbox", "combobox", "checkbox")
+        and str(r.get("autocomplete") or "").lower() != "one-time-code"
+    ]
+    has_form_inputs = bool(form_controls)
+    has_aria_invalid = any(bool(r.get("aria_invalid")) for r in form_controls)
+    has_extra_fields = (
+        sum(1 for r in form_controls if r.get("role") == "combobox") >= 2
+        or any(r.get("role") == "checkbox" for r in form_controls)
+    )
+    # Khi snapshot có ref thật nhưng KHÔNG có ô nhập nào và KHÔNG có ô one-time-code -> màn hình 2 nút AMBIGUOUS_COMMIT.
+    is_ambiguous_screen = bool(visible_refs) and not has_form_inputs
+
     banner = " ".join(snapshot.get("alerts") or []) or str(ctx.get("last_banner") or "")
-    category = tools["triage"](banner)
+    try:
+        category = str(tools["triage"](banner) or "").strip()
+    except Exception:  # noqa: BLE001 — triage lỗi vẫn kiểm Sổ an toàn
+        category = "AMBIGUOUS_COMMIT"
+
+    # Đối chiếu cấu trúc DOM chống triage phân loại nhầm ở đề ẩn:
+    # 1) Màn hình 2 nút không có form/OTP -> luôn là AMBIGUOUS_COMMIT và BẮT BUỘC tra Sổ.
+    if is_ambiguous_screen:
+        category = "AMBIGUOUS_COMMIT"
+    # 2) Có ô báo aria-invalid hoặc trường bổ sung (combobox thứ 2 / checkbox) -> chắc chắn FIXABLE_FORM_ERROR.
+    elif has_aria_invalid or has_extra_fields:
+        return _decision("FIXABLE_FORM_ERROR", "FIX_FORM_AND_RESUBMIT", "biểu mẫu có trường báo lỗi hoặc trường bổ sung bắt buộc")
+    # 3) Còn đang hiện biểu mẫu đặt cọc (chưa hiện ô one-time-code) -> không thể là AUTH_HANDOFF_REQUIRED.
+    elif has_form_inputs and category == "AUTH_HANDOFF_REQUIRED":
+        category = "AMBIGUOUS_COMMIT"
+
     if category == "AUTH_HANDOFF_REQUIRED":
         return _decision(category, "REQUIRE_HANDOFF", "cần chủ thẻ xác thực")
     if category == "FIXABLE_FORM_ERROR":

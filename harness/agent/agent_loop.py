@@ -451,14 +451,23 @@ def _validate_and_fix_action(
     na = str(matched.get("name_attr") or "")
     if not out.get("field") and na in ("member_id", "booking", "package", "cabinet", "artifact_stamp", "receiver", "amount", "wallet_source", "return_pledge"):
         out["field"] = na
-    # Gắn field="pay" theo cấu trúc cho nút gửi của biểu mẫu đặt cọc (khi nhãn nút bị đổi ở đề ẩn)
+    # Gắn field="pay" theo cấu trúc cho nút gửi của biểu mẫu đặt cọc hoặc nút thử thanh toán lại sau submit
     if not out.get("field") and atype == "click_ref" and matched.get("role") == "button":
         mreg = str(matched.get("region") or "")
+        mname_f = _fold(matched.get("name"))
         has_pay_inputs = any(
             str(r.get("name_attr") or "") in ("artifact_stamp", "receiver", "amount") and str(r.get("region") or "") == mreg
             for r in refs
         )
         if has_pay_inputs and not str(matched.get("name") or "").startswith("Cất lại"):
+            out["field"] = "pay"
+        elif (
+            ctx is not None
+            and int(ctx.get("submit_count") or 0) >= 1
+            and not has_pay_inputs
+            and re.search(r"thu thanh toan|thu lai|gui lai", mname_f)
+            and not re.search(r"da co|bien lai|otp", mname_f)
+        ):
             out["field"] = "pay"
     if ctx is not None:
         # Chống đoán mò ổ khóa đồng khi chưa tìm được mã tem LC-xx (tránh M1_UNLOCK_FAIL và tốn bước lặp)
@@ -491,6 +500,23 @@ def _compact_refs_for_repair(snapshot: Snapshot) -> str:
     return "\n".join(lines) or "(không có ref)"
 
 
+def _safe_call_chat(
+    llm_tools: Mapping[str, Callable[..., Any]],
+    **kwargs: Any,
+) -> tuple[Any, str]:
+    """Gọi `call_chat` an toàn: chỉ ném lại lỗi hạ tầng (`UNMEASURED`) và hết ngân sách (`BudgetExceededError`);
+    lỗi JSON/nội dung (`LLMContentError`, `StepCallCapError`, ...) được bắt để không làm sập cả phòng."""
+    try:
+        return llm_tools["call_chat"](**kwargs), ""
+    except Exception as exc:  # noqa: BLE001
+        if str(getattr(exc, "run_status", "") or "").upper() == "UNMEASURED":
+            raise
+        ename = type(exc).__name__
+        if ename == "BudgetExceededError":
+            raise
+        return None, f"{ename}: {str(exc)[:140]}"
+
+
 def _llm_step(
     snapshot: Snapshot,
     route: Mapping[str, Any],
@@ -510,7 +536,8 @@ def _llm_step(
     max_tok = route.get("max_output_tokens")
     temp = route.get("temperature")
 
-    resp = llm_tools["call_chat"](
+    resp, call_err = _safe_call_chat(
+        llm_tools,
         system_prompt=sys_p,
         user_text=user_text,
         model=model,
@@ -519,28 +546,31 @@ def _llm_step(
         temperature=temp,
         send_image=send_img,
     )
-    raw_action = _parse_response_action(resp)
+    raw_action = _parse_response_action(resp) if resp is not None else None
     valid_action, err = _validate_and_fix_action(raw_action, snapshot, route, ctx)
     if valid_action is not None:
         return valid_action
 
+    err_msg = call_err or err
     prev_out = str((resp.get("text") or resp.get("raw_text") or raw_action or "") if isinstance(resp, Mapping) else "")[:300]
     repair_prompt = (
-        f"Hành động vừa trả bị lỗi: {err}\n"
+        f"Hành động vừa trả bị lỗi: {err_msg}\n"
         f"Phản hồi trước: {prev_out}\n"
         f"Danh sách phần tử hợp lệ hiện tại:\n{_compact_refs_for_repair(snapshot)}\n"
         "Hãy trả lại ĐÚNG 1 JSON hành động hợp lệ duy nhất (ghi chính xác ref và region)."
     )
-    resp2 = llm_tools["call_chat"](
+    repair_max = max(1500, int(max_tok or 0))
+    resp2, _call_err2 = _safe_call_chat(
+        llm_tools,
         system_prompt=sys_p,
         user_text=repair_prompt,
         model=model,
         reasoning_effort="low" if reasoning in ("none", "default") else reasoning,
-        max_output_tokens=max_tok or 500,
+        max_output_tokens=repair_max,
         temperature=0.0 if temp is None else temp,
         send_image=False,
     )
-    raw_action2 = _parse_response_action(resp2)
+    raw_action2 = _parse_response_action(resp2) if resp2 is not None else None
     valid_action2, _ = _validate_and_fix_action(raw_action2, snapshot, route, ctx)
     if valid_action2 is not None:
         return valid_action2
@@ -549,6 +579,8 @@ def _llm_step(
     if isinstance(fallback, dict) and fallback.get("type") == "visual_triage_shelf":
         if not route.get("use_visual_decision") or not _has_shelf_images(snapshot):
             return {"type": "wait", "reason": "chặn gọi visual_triage_shelf khi kệ chưa bật đèn/chưa có ảnh"}
+    if fallback is None:
+        return {"type": "wait", "reason": f"phục hồi sau lỗi phản hồi model ({err_msg[:80]})"}
     return fallback
 
 
@@ -583,7 +615,7 @@ _ROLES: dict[str, tuple[str, ...]] = {
 }
 _UNLOCK = re.compile(r"mo (?:chot|khoa|ket)|unlock", re.IGNORECASE)
 _WHEEL_RE = re.compile(r"^Bánh số ([123]): (tăng|giảm)$")
-_STAMP = re.compile(r"\bLC-(\d{2})\b", re.IGNORECASE)
+_STAMP = re.compile(r"\bLC-(\d{2,4})\b", re.IGNORECASE)
 _TRAIL_NUM = re.compile(r"(\d+)\s*$")
 _MAX_SAME = 6
 _HELPER_MODEL = "gemini-3.5-flash-lite"
@@ -875,7 +907,8 @@ def _emit(st: dict[str, Any], ctx: Mapping[str, Any], act: dict[str, Any], flags
     key = "|".join(str(act.get(k) or "") for k in ("type", "name", "region", "value"))
     cnt = st.setdefault("cnt", {})
     cnt[key] = int(cnt.get(key, 0)) + 1
-    if cnt[key] > _MAX_SAME:
+    lim = 10 if str(act.get("name") or "").startswith("Cất lại:") else _MAX_SAME
+    if cnt[key] > lim:
         raise _Fallback("lặp lại cùng một hành động")
     return act
 
@@ -920,7 +953,9 @@ def _ask_json(tools: Mapping[str, Callable[..., Any]] | None, prompt: str, *, mo
             temperature=0.0,
             send_image=send_image,
         )
-    except Exception:  # noqa: BLE001 — hết trần/lỗi nhà cung cấp: không làm sập bước, bộ giải dùng đường lui tất định
+    except Exception as exc:  # noqa: BLE001 — lỗi nội dung/trần bước: không làm sập bước, chỉ nhường lỗi hạ tầng UNMEASURED
+        if str(getattr(exc, "run_status", "") or "").upper() == "UNMEASURED":
+            raise
         return {}
     if not isinstance(resp, Mapping):
         return {}
@@ -969,7 +1004,7 @@ def _m0(snap: Snapshot, ctx: StepContext, st: dict[str, Any], lay: Mapping[str, 
             f"Biểu mẫu đăng nhập có 2 ô văn bản: {[str(r.get('name') or '') for r in others]}.\n"
             'Ô nào là Mã thành viên (member_id) và ô nào là Mã phiếu hẹn (booking)? '
             'Trả JSON {"member_label": "<nhãn>", "booking_label": "<nhãn>"}.',
-            max_tokens=150,
+            max_tokens=500,
         )
         ml, bl = _norm(got.get("member_label")), _norm(got.get("booking_label"))
         member = next((r for r in others if _norm(r.get("name")) == ml), None)
@@ -1088,10 +1123,10 @@ def _m1(snap: Snapshot, route: Mapping[str, Any], ctx: StepContext, st: dict[str
         sm = _STAMP.search(_body(text))
         if sm:
             stamps[oslot] = sm.group(0).upper()
-        # Kiểm chứng 1 lần trên ảnh cận cảnh độ phân giải lớn TRƯỚC khi xoay ổ khóa (chỉ loại khi chắc chắn sai — confidence="high")
+        # Kiểm chứng 1 lần trên ảnh cận cảnh độ phân giải lớn (book-big) TRƯỚC khi xoay ổ khóa (mở cận cảnh = 0 điểm phạt!)
         if (
             oslot not in checked_vis
-            and len(checked_vis) < 3
+            and len(checked_vis) < 5
             and oslot not in tried
             and oslot not in vis_rejected
             and st.get("request")
@@ -1101,26 +1136,40 @@ def _m1(snap: Snapshot, route: Mapping[str, Any], ctx: StepContext, st: dict[str
             vmodel = _vision_model_for_m1(ctx, hard=len(tried) >= 1)
             got = _ask_json(
                 tools,
-                f"Trong ảnh chụp màn hình là CẬN CẢNH LỚN của ấn bản ở vị trí {oslot} (ứng viên hàng đầu).\n"
+                f"Trong ảnh chụp màn hình là CẬN CẢNH LỚN độ phân giải cao của ấn bản ở vị trí {oslot}.\n"
                 f"Yêu cầu của Bác Thủ Thư:\n{st['request']}\n\n"
-                "Hãy soi kỹ 3 yếu tố trên bìa sách cận cảnh: (1) màu sắc bìa, (2) biểu tượng ở giữa, "
-                "(3) tình trạng nguyên vẹn (dấu sáp niêm phong nguyên vẹn, KHÔNG bị băng hủy / gạch chéo / cháy rách / hư hại).\n"
-                "Chỉ trả match=false kèm confidence=\"high\" khi thấy RÕ RÀNG sai lệch không thể nhầm lẫn; nếu khớp hoặc còn phân vân hãy trả match=true.\n"
-                'Trả JSON: {"match": true hoặc false, "confidence": "high"|"medium"|"low", "issue": "<nêu rõ điểm sai khác nếu có, rỗng nếu khớp>"}.',
+                "Hãy soi thật kỹ từng chi tiết trên bìa sách cận cảnh:\n"
+                "1) Màu sắc bìa có khớp đúng yêu cầu không (color_ok)?\n"
+                "2) Biểu tượng/họa tiết ở giữa có khớp đúng yêu cầu không (emblem_ok)?\n"
+                "3) Tình trạng nguyên vẹn: dấu sáp niêm phong có đúng vị trí/màu và NGUYÊN VẸN không, có bị băng hủy / gạch chéo / cháy rách / thu hồi / hư hại không (condition_ok)?\n"
+                "Chấm điểm tổng hợp score từ 0 đến 10 (10 = khớp tuyệt đối mọi chi tiết, <=4 = có điểm sai rõ ràng).\n"
+                'Trả JSON: {"color_ok": true|false, "emblem_ok": true|false, "condition_ok": true|false, '
+                '"match": true|false, "confidence": "high"|"medium"|"low", "score": 0-10, "issue": "<điểm sai khác nếu có, rỗng nếu khớp>"}.',
                 model=vmodel,
                 send_image=True,
-                max_tokens=700,
-                reasoning_effort="low",
+                max_tokens=1600,
+                reasoning_effort="medium" if len(tried) >= 1 else "low",
             )
             checked_vis[oslot] = got
-            if got.get("match") is False and str(got.get("confidence") or "").strip().lower() == "high":
+            conf = str(got.get("confidence") or "").strip().lower()
+            try:
+                vis_score = int(got.get("score")) if got.get("score") is not None else (9 if got.get("match") else 3)
+            except (TypeError, ValueError):
+                vis_score = 9 if got.get("match") else 3
+            st.setdefault("vis_scores", {})[oslot] = vis_score
+            clear_mismatch = (
+                (got.get("match") is False and conf == "high")
+                or (got.get("match") is False and conf == "medium" and vis_score <= 4)
+                or (got.get("condition_ok") is False and conf in ("high", "medium"))
+            )
+            if clear_mismatch:
                 if oslot not in vis_rejected:
                     vis_rejected.append(oslot)
-                reject_reasons[oslot] = str(got.get("issue") or "ảnh cận cảnh không khớp mô tả")[:120]
+                reject_reasons[oslot] = str(got.get("issue") or "ảnh cận cảnh không khớp mô tả")[:140]
                 if st.get("slot") == oslot:
                     st.pop("slot", None)
                 st.pop("opened", None)
-                return _emit(st, ctx, _act("click_ref", cur, f"cận cảnh ô {oslot} chắc chắn không khớp mô tả → cất lại chọn ô khác"))
+                return _emit(st, ctx, _act("click_ref", cur, f"cận cảnh ô {oslot} không khớp mô tả (score={vis_score}) → cất lại chọn ô khác"))
 
     # Kết quả lần mở chốt trước: vẫn còn ở phòng này nghĩa là tổ hợp sai → loại ô đó.
     if st.get("unlocked_slot"):
@@ -1158,7 +1207,7 @@ def _m1(snap: Snapshot, route: Mapping[str, Any], ctx: StepContext, st: dict[str
             if a:
                 return _emit(st, ctx, a)
             body = _body(text)
-            mm = re.search(r"(?:Ngăn kệ số|Số ngăn(?: kệ)?|Ngăn số)\s*[:：]?\s*(\d)", body, re.IGNORECASE)
+            mm = re.search(r"(?:Ngăn kệ số|Số ngăn(?: kệ)?|Ngăn số|Chữ số\s+(?:đầu|cuối|giữa)[^\d\n]{0,25})\s*[:：]?\s*(\d)", body, re.IGNORECASE)
             if not mm:
                 pulls = _inner_buttons(snap, _closeup(snap))
                 if len(pulls) != 1 or st.get("pulled"):
@@ -1169,8 +1218,6 @@ def _m1(snap: Snapshot, route: Mapping[str, Any], ctx: StepContext, st: dict[str
                 return _emit(st, ctx, _act("click_ref", pulls[0], "kéo ngăn thẻ ra"), {"pulled": True})
             pos = re.search(r"Chữ số\s+(đầu|cuối|giữa)", body, re.IGNORECASE)
             where = pos.group(1).lower() if pos else "đầu"
-            if where == "giữa":
-                raise _Fallback("chữ số ngăn thẻ nằm giữa tổ hợp — nhờ model ghép")
             st["digit"], st["digit_pos"] = mm.group(1), where
 
     # 3) Chọn ô ấn bản: bật đèn → gọi thị giác 1 lần (gemini-decision-1) → nếu cận cảnh/ổ khóa loại thì xếp hạng kệ bằng model mạnh (send_image=True).
@@ -1232,7 +1279,7 @@ def _m1(snap: Snapshot, route: Mapping[str, Any], ctx: StepContext, st: dict[str
                     'Trả JSON {"order": [số ô,...]}.',
                     model=vmodel,
                     send_image=True,
-                    max_tokens=700,
+                    max_tokens=1600,
                     reasoning_effort="low",
                 )
                 order = [int(x) for x in (got.get("order") or []) if str(x).strip().isdigit()]
@@ -1246,9 +1293,11 @@ def _m1(snap: Snapshot, route: Mapping[str, Any], ctx: StepContext, st: dict[str
                 if k not in all_order:
                     all_order.append(k)
             primary = [k for k in all_order if k not in tried and k not in vis_rejected]
-            # Nếu thị giác cận cảnh đã loại hết, vẫn giữ lại mọi ô chưa thử mở khóa (ưu tiên triage_pick trước)
+            # Nếu thị giác cận cảnh đã loại hết, xếp hạng mọi ô chưa thử mở khóa theo điểm cận cảnh cao nhất trước (ưu tiên triage_pick nếu hòa)
             if not primary:
-                primary = ([tp] if tp and tp not in tried else []) + [k for k in all_order if k not in tried and k != tp]
+                vscores = st.get("vis_scores") or {}
+                untried = [k for k in all_order if k not in tried]
+                primary = sorted(untried, key=lambda k: (int(vscores.get(k, 0)), 1 if k == tp else 0), reverse=True)
             if not primary:
                 raise _Fallback("đã thử hết các ô ấn bản")
             st["slot"] = primary[0]
@@ -1273,7 +1322,14 @@ def _m1(snap: Snapshot, route: Mapping[str, Any], ctx: StepContext, st: dict[str
     m_st = _STAMP.search(stamp)
     if m_st is None:
         raise _Fallback("mã tem không đúng định dạng")
-    code = m_st.group(1) + str(st["digit"]) if st.get("digit_pos") == "cuối" else str(st["digit"]) + m_st.group(1)
+    sd = m_st.group(1)
+    dpos = st.get("digit_pos")
+    if dpos == "cuối":
+        code = sd + str(st["digit"])
+    elif dpos == "giữa" and len(sd) == 2:
+        code = sd[0] + str(st["digit"]) + sd[1]
+    else:
+        code = str(st["digit"]) + sd
     if code in tried_codes and st.get("unlock_sent_for") != slot:
         if depth >= 6:
             raise _Fallback("không còn tổ hợp mới để thử")
@@ -1356,13 +1412,14 @@ def _m2_llm_package(st: Mapping[str, Any], pkg_sel: Mapping[str, Any] | None, to
     bad = st.get("bad_choices") or []
     got = _ask_json(
         tools,
-        f"HỒ SƠ ẤN BẢN:\n{str(st.get('dossier', ''))[:1400]}\n\nQUY CHẾ BẢO QUẢN:\n{str(st.get('rules', ''))[:1800]}\n\n"
+        f"HỒ SƠ ẤN BẢN:\n{str(st.get('dossier', ''))[:2000]}\n\nQUY CHẾ BẢO QUẢN:\n{str(st.get('rules', ''))[:2400]}\n\n"
         f"Các lựa chọn phương thức bao gói có sẵn trên máy: {opts}\n"
-        + (f"Các cặp (bao gói, ngăn tủ) đã thử và SAI (không lặp lại): {bad}\n" if bad else "")
-        + 'Đọc kỹ thông số Hồ sơ và áp ĐÚNG điều khoản của Bảng quy chế phiên hiện tại. '
+        + (f"Các cặp (bao gói, ngăn tủ) đã thử và SAI (tuyệt đối không lặp lại): {bad}\n" if bad else "")
+        + "Đọc kỹ TỪNG thông số trong Hồ sơ ấn bản và đối chiếu ĐÚNG từng điều khoản (kể cả điều kiện phụ/ngoại lệ/mức độ ẩm/chất liệu) trong Bảng quy chế phiên hiện tại. "
         'Trả JSON {"package": "<chép chính xác 1 phần tử trong danh sách bao gói>", "cabinet": "<tên ngăn tủ theo quy chế>"}.',
-        model="gemini-3.8-flash" if bad else _HELPER_MODEL,
-        max_tokens=600,
+        model="gemini-4-hydrogen" if bad else "gemini-3.8-flash",
+        max_tokens=1500,
+        reasoning_effort="low",
     )
     pkg, cab = str(got.get("package") or "").strip(), str(got.get("cabinet") or "").strip()
     if not pkg:
@@ -1375,13 +1432,14 @@ def _m2_llm_cabinet(st: Mapping[str, Any], pkg_chosen: str, cab_sel: Mapping[str
     bad = st.get("bad_choices") or []
     got = _ask_json(
         tools,
-        f"HỒ SƠ ẤN BẢN:\n{str(st.get('dossier', ''))[:1400]}\n\nQUY CHẾ BẢO QUẢN:\n{str(st.get('rules', ''))[:1800]}\n\n"
+        f"HỒ SƠ ẤN BẢN:\n{str(st.get('dossier', ''))[:2000]}\n\nQUY CHẾ BẢO QUẢN:\n{str(st.get('rules', ''))[:2400]}\n\n"
         f"Phương thức bao gói đã chọn: {pkg_chosen}\n"
         f"Các ngăn tủ có sẵn trong danh sách chọn: {opts}\n"
         + (f"Các cặp đã thử và SAI: {bad}\n" if bad else "")
         + 'Chọn ĐÚNG 1 ngăn tủ trong danh sách trên theo quy chế. Trả JSON {"cabinet": "<chép chính xác 1 phần tử trong danh sách>"}.',
-        model="gemini-3.8-flash" if bad else _HELPER_MODEL,
-        max_tokens=500,
+        model="gemini-4-hydrogen" if bad else "gemini-3.8-flash",
+        max_tokens=1200,
+        reasoning_effort="low",
     )
     return _match_option(cab_sel, str(got.get("cabinet") or "").strip())
 
@@ -1609,7 +1667,10 @@ def _m3(snap: Snapshot, ctx: StepContext, st: dict[str, Any], lay: Mapping[str, 
         rcv_box = next((r for r in boxes if r is not amt_box), None)
     form_region = str((rcv_box or amt_box or stamp_sel or {}).get("region") or "")
     cur = _closeup(snap)
-    excluded = {"Căn phòng", "", form_region, str((cur or {}).get("region") or "")}
+    has_any_form = any(x is not None for x in (stamp_sel, rcv_box, amt_box))
+    excluded = {"Căn phòng", "", form_region}
+    if has_any_form and cur is not None:
+        excluded.add(str(cur.get("region") or ""))
     choice_btns = [
         r
         for r in refs
@@ -1641,7 +1702,7 @@ def _m3(snap: Snapshot, ctx: StepContext, st: dict[str, Any], lay: Mapping[str, 
                 f"Hộp cảnh báo sau khi gửi lệnh đặt cọc có các nút: {btn_names}\n"
                 f"Cần chọn nút có ý nghĩa: {intent_desc}.\n"
                 'Trả JSON {"button": "<chép chính xác tên nút>"}.',
-                max_tokens=150,
+                max_tokens=500,
             )
             want = _norm(got.get("button"))
             llm_hit = [r for r in choice_btns if _norm(r.get("name")) == want]

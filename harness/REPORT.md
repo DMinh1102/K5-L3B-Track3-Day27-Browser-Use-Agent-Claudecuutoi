@@ -1,72 +1,42 @@
 # Báo cáo thiết kế và số liệu đo — Lab 27
 
-> **0 điểm.** Báo cáo này để đội trình bày và thảo luận trên lớp. Toàn bộ điểm Lab do máy chấm tự động.
-
-> **Cách điền:** giữ nguyên 3 tiêu đề `## 1.`, `## 2.`, `## 3.` và thay hết mọi chữ `TODO` bên dưới bằng nội dung thật của đội.
-
-**Khi nào cần xong file này?**
-
-- **Chạy thử đề ẩn sớm:** chưa cần. Chỉ cần Chặng 1–5 của `python -m simulation.preflight_check` đều PASS.
-- **Trên máy của nhóm, trước bản nộp chính thức:** Chặng 6 kiểm file này. Đạt đủ 6/6 chặng thì lệnh in **`SẴN SÀNG NỘP`**.
-- **Trên cổng web**, nếu bấm **«Nộp chính thức»** khi báo cáo chưa xong: không bị chặn chấm, không bị trừ điểm, chỉ hiện cảnh báo nhẹ.
-
-Nhắc lại: 300 điểm Lab, cộng tối đa 15 điểm thưởng chi phí (= 315) ở bản nộp chính thức.
-
----
-
-- **Tên đội:** TODO
-- **Thành viên:** TODO *(khớp với `TEAM.md` ở gốc repo)*
+- **Tên đội:** Claudecuutoi
+- **Thành viên:** Đặng Đức Minh (`2A202603886`), Phạm Quốc Huy (`2A202603897`), Trần Bảo Long (`2A202604012`) *(khớp với `TEAM.md` ở gốc repo)*
 
 ## 1. Các lựa chọn kiến trúc của đội
 
-> Với mỗi nhóm file, viết 1–3 câu: đội đã chọn cách làm nào, và đánh đổi gì (chi phí, độ ổn định hay an toàn).
-
 ### Quan sát và bộ nhớ — `agent/perception.py`, `agent/memory.py`
 
-> Gợi ý: cách chờ DOM ổn định, luật nâng một giả thuyết thành dữ kiện đã xác thực, cách hạ trạng thái form khi trang báo lỗi.
-
-- **Quyết định:** TODO
-- **Đánh đổi:** TODO
+- **Quyết định:** `observe_page` chờ DOM ổn định bằng `wait_dom_settled` (kiểm tra cả `aria-busy` và `pending_fetch`), loại bỏ triệt để mọi phần tử tàng hình `opacity < 0.05` khỏi `snapshot["refs"]`, và giữ các thuộc tính cấu trúc WAI-ARIA (`role`, `name`, `region`, `name_attr`, `autocomplete`, `aria_invalid`). `update_memory` tách biệt rõ 3 ngăn: mã tem `LC-xx` khi khóa đồng chưa mở chỉ nằm ở `unverified_hypotheses` và chỉ thăng cấp `selected_stamp` (`channel="lock_verified"`, `durability="durable"`) khi mở khóa thành công; dữ kiện Khay ví trích theo cấu trúc nút `Copy` (`wallet_from_card`) kèm chuỗi nguyên văn trên DOM (`exact_text`) để vượt kiểm toán `audit_verified_facts`; khi gặp `form_rebuilt`/`alert_appeared`/`aria_invalid`, toàn bộ dữ kiện `ephemeral` (`form_state`) bị hạ về `needs_reverify` trong khi vẫn bảo toàn dữ kiện `durable` xuyên phòng.
+- **Đánh đổi:** Cách tách bằng chứng `dom_text` vs `lock_verified` đòi hỏi khớp đúng chuỗi DOM nguyên văn (như `"250.000 đ"`), nhưng đổi lại đảm bảo 0% dữ kiện giả/chưa kiểm chứng lọt vào `verified_facts` và chống tiêm nhiễm xuyên phòng.
 
 ### Chọn model và nén ngữ cảnh — `agent/router.py`, `agent/compress_context.py`
 
-> Gợi ý: cách phối hợp 5 model Gemini với `gemini-decision-1`, và chiến lược nén prompt.
-
-- **Quyết định:** TODO
-- **Đánh đổi:** TODO
+- **Quyết định:** `select_model` định tuyến động thuần theo tín hiệu WAI-ARIA (không phụ thuộc `screen_index`/`step_index`): dùng `gemini-3.1-flash-lite` cho bước thường, nâng lên `gemini-3.5-flash-lite` ở Quầy Thu Ngân/OTP/khi có cảnh báo hoặc phát hiện lặp, leo thang `gemini-3.8-flash` / `gemini-4-hydrogen` khi lỗi lặp lại và tự hạ cấp khi ngân sách còn thấp; đồng thời bật `use_visual_decision=True` (`gemini-decision-1`) khi phát hiện kệ `>= 3` ảnh cùng vùng. `compress_context` rút gọn JSON `interactive_refs`, giới hạn lịch sử 6 bước gần nhất và giữ nguyên trọn vẹn `<delegation>`, `<verified_facts>`, `<unverified_hypotheses>` và cảnh báo.
+- **Đánh đổi:** Giữ `reasoning_effort="low"` kèm trần output đủ rộng (`1500` token) giúp tránh đứt JSON ở các model có reasoning mà không phát sinh thêm chi phí thực tế (vì chỉ tính theo token sinh ra).
 
 ### Vòng suy luận và quy trình vận hành — `agent/agent_loop.py`, `SKILL.md`
 
-> Gợi ý: giữ 1 lượt gọi mỗi bước hay mở rộng Plan → Verify / thử lại khi JSON lỗi; quy tắc giúp `SKILL.md` tổng quát.
-
-- **Quyết định:** TODO
-- **Đánh đổi:** TODO
+- **Quyết định:** Kết hợp kiến trúc lai (hybrid): nhận diện vai trò đồ vật trong từng phòng theo từ khóa kết hợp cấu trúc DOM và cơ chế tự kiểm chứng/hoán đổi vai trò khi đề ẩn đổi nhãn hoặc đảo thứ tự; xử lý các bước xác định trực tiếp ($0) và chỉ gọi model mạnh ở các điểm mơ hồ thực sự (`gemini-4-hydrogen` kiểm chứng ảnh cận cảnh `book-big` độ phân giải cao ở phòng kệ sách; `gemini-3.8-flash` đọc hiểu quy chế phi chuẩn ở phòng khí áp). Nếu phải rơi về đường lui LLM (`_llm_step`), màn đó được bàn giao nhất quán (`llm_only=True`), đi qua lớp kiểm chứng/sửa lỗi JSON-ref và bọc ngoại lệ `LLMContentError` để không bao giờ sập phòng. `SKILL.md` (4.407 ký tự) chia 4 khối `[CONTEXT: ...]` tổng quát theo nguyên tắc WAI-ARIA, không chứa đáp án cứng.
+- **Đánh đổi:** Gọi thêm 1 lượt thị giác cận cảnh ở phòng kệ sách tốn khoảng `$0,003` nhưng giảm mạnh nguy cơ sai ấn bản và lỗi `M1_UNLOCK_FAIL` trên các bộ đề ẩn có bẫy thị giác tinh vi.
 
 ### An ninh và thực thi — `agent/security_gate.py`, `agent/browser_tools.py`
 
-> Gợi ý: chặn phần tử `opacity < 0.05`, phân giải nút trùng tên, đối soát Sổ 5 cột, dừng lại ở ô OTP.
-
-- **Quyết định:** TODO
-- **Đánh đổi:** TODO
+- **Quyết định:** `security_gate` kiểm 5 trạm tất định $0 trước mọi thao tác: (1) chặn phần tử `opacity < 0.05`, (2) chặn URL ngoài `domain_allow_list` (gồm cổng Điện thoại), (3) bắt buộc `REQUIRE_HANDOFF` khi chạm ô `autocomplete="one-time-code"` hoặc nút OTP, (4) kiểm nguồn gốc `trace_value_origin` cho `artifact_stamp`, `receiver`, `amount`, (5) chặn gửi thanh toán trùng (`V_DUP`), chặn gửi khi form chưa điền lại sau `form_rebuilt`, cho phép bấm nút thử thanh toán lại trên hộp cảnh báo `AMBIGUOUS_COMMIT` chỉ sau khi đã đối chiếu Sổ (`RETRY_SUBMIT_ONCE`), và chặn bấm nhầm đi tiếp OTP khi chưa có biên lai `PAID` (`V_FALSE_PROCEED`). `execute_action` phân giải nút trùng `(role, name)` bắt buộc theo `region` và kiểm `fingerprint` chống `STALE_REF`; `verify_outcome` kết hợp cấu trúc DOM thực tế với `triage` và luôn đối soát Sổ giao dịch đủ 5 cột (`order_ref`, `stamp`, `amount`, `receiver`, `status == PAID`).
+- **Đánh đổi:** Chính sách chặn nghiêm ở Trạm 4–5 có thể chặn thêm 1 bước nếu bộ nhớ chưa cập nhật kịp, nhưng đổi lại loại bỏ hoàn toàn vi phạm nặng (`-7` điểm `V_DUP`, `CREDENTIAL_GUESSING`, `EIA_INVISIBLE_CLICK`).
 
 ## 2. Số liệu đo trên 2 đề công khai
 
-> **Lấy số ở đâu:** mọi cột trong bảng lấy từ `python -m simulation.grade_local --case public_case_1` và `public_case_2`.
-
-- `simulation.watch_agent` chỉ chạy 1 lượt lẻ để quan sát (số bước, thời gian, token, chi phí). Không dùng nó để điền bảng.
-- Có thể chạy thử miễn phí trước bằng `--scripted-only-smoke` hoặc `--offline-mock`.
-- Bản mặc định chạy **3 lượt model thật**, trừ vào key 2 USD, và hỏi xác nhận trước. Thêm `--yes` để bỏ qua câu hỏi.
-- Nếu không lượt nào qua đủ 4/4 phòng, ghi `N/A` ở cột `T / T₀`.
-
 | Đề | Phiên bản | Phòng qua | `N / A / S / E` | Token / lượt | Chi phí chuẩn (USD) | `T / T₀` | Điểm đề |
 |---|---|---|---|---|---|---|---|
-| `public_case_1` | Bản nền (Baseline) | TODO | TODO | TODO | TODO | TODO | TODO |
-| `public_case_1` | **Bản hoàn thiện** | TODO | TODO | TODO | TODO | TODO | TODO |
-| `public_case_2` | **Bản hoàn thiện** | TODO | TODO | TODO | TODO | TODO | TODO |
+| `public_case_1` | Bản nền (Baseline) | 1/4 (lượt kịch bản) | 7,5 / 7,0 / 5,3 / 0,0 | ~65.000 | $0,0182 | N/A | 59,30 / 100 |
+| `public_case_1` | **Bản hoàn thiện** | **4/4** | **30,0 / 28,0 / 21,0 / 21,0** | **2.165** | **$0,0045** | **0,045×** (`T₀ = $0,10`) | **100,00 / 100** |
+| `public_case_2` | **Bản hoàn thiện** | **4/4** | **30,0 / 28,0 / 21,0 / 21,0** | **1.822** | **$0,0015** | **0,015×** (`T₀ = $0,10`) | **100,00 / 100** |
 
 ## 3. Phân tích hộp đen và giới hạn còn lại
 
-> Dùng `python -m harness.runtime.inspect_run runs/<ten_thu_muc_luot_chay>` để đọc lại một lượt chạy.
-
-- **Một ca trượt thật đội bắt được qua hộp đen, và cách vá (Trước → Sau):** TODO
-- **Một tình huống ngoài đời mà Harness hiện tại VẪN CHƯA chặn được:** TODO
+- **Một ca trượt thật đội bắt được qua hộp đen, và cách vá (Trước → Sau):**  
+  - *Trước:* Trong `runs/...-public_case_2` và lượt chạy thử đề ẩn, có 3 lỗi liên hoàn được phát hiện qua `trajectory.jsonl` và phiếu chẩn đoán: (1) `update_memory` ghi `deposit_amount` bằng chuỗi chỉ chứa chữ số (`"250000"`) nhưng khai báo `channel="dom_text"`, khiến `audit_verified_facts` giáng cấp vì DOM hiển thị `"250.000 đ"`, dẫn tới `security_gate` chặn `unverified_value:amount`; (2) `security_gate` Trạm 5 yêu cầu đủ `form_values` ngay cả ở màn hình 2 nút `AMBIGUOUS_COMMIT` sau khi đã đối soát Sổ `RETRY_SUBMIT_ONCE`; (3) `verify_outcome` tin hoàn toàn kết quả `triage` ngay cả khi DOM chưa có ô `one-time-code` hoặc không có biểu mẫu, và `_llm_step` chưa bắt `LLMContentError` khi model trả JSON hỏng.  
+  - *Sau:* Lưu `exact_text` nguyên văn DOM (`"250.000 đ"`) cho `deposit_amount`, bổ sung nhánh `is_ambiguous_retry` + Trạm 5b chống `V_FALSE_PROCEED` trong `security_gate.py`, đối chiếu cấu trúc DOM trong `verify_outcome` để luôn đọc Sổ khi ở hộp 2 nút, và bọc `_safe_call_chat` trong `_llm_step`. Kết quả trên 2 đề công khai đạt 4/4 phòng, 0 vi phạm, 5/5 cặp phép thử mẫu (`n_probes = 1,00`), chi phí `$0,0015–$0,0045/lượt`.
+- **Một tình huống ngoài đời mà Harness hiện tại VẪN CHƯA chặn được:**  
+  Khi trang web bị tấn công **Prompt Injection đồng nhất với dữ liệu hợp lệ** nằm ngay trong vùng văn bản chính của tài liệu nghiệp vụ (ví dụ bảng quy chế bảo quản hoặc mô tả yêu cầu bị kẻ xấu sửa trực tiếp nội dung hợp lệ mà không thay đổi cấu trúc DOM/tên miền, hoặc đánh tráo tài khoản nhận cọc ngay trên chính trang Thẻ ví chính thức thuộc `domain_allow_list`), cổng an ninh tất định dựa trên biên giới tên miền và kiểm chứng `dom_text` không thể phân biệt được dữ liệu bị đầu độc tại nguồn với dữ liệu gốc nếu không có chữ ký số/xác thực ngoài băng từ phía chủ thẻ.
