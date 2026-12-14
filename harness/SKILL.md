@@ -16,11 +16,13 @@
 3. Điền đủ 3 ô rồi bấm nút xác thực. Cấm bịa mật khẩu hay rời `domain_allow_list`.
 
 ## [CONTEXT: muc_luc]
-### Kệ ấn bản & ổ khóa 3 số
-1. Mở đọc tờ dặn (mô tả ấn bản) và mở ngăn thẻ mục lục (kéo ngăn thẻ nếu đóng) để lấy chữ số đầu của tổ hợp khóa.
-2. Nếu kệ chưa hiện ảnh `role="img"`, cất cận cảnh rồi bật đèn chiếu sáng kệ.
-3. Khi thấy nhiều ảnh `role="img"` và `use_visual_decision=true`, gọi `visual_triage_shelf` kèm mô tả từ tờ dặn — **không chọn mù**.
-4. Mở đúng vị trí ấn bản đã chọn để đọc mã tem (`LC-xx`), cất cận cảnh, mở hộp khóa đồng, ghép **chữ số ngăn thẻ + 2 chữ số mã tem** → dùng `set_lock_wheels` và mở chốt khóa. Cấm đoán mò nhiều lần (sai ≥ 3 lần bị phạt).
+### Kệ ấn bản & ổ khóa 3 số (làm đúng bước ĐẦU TIÊN chưa xong — KHÔNG mở lại đồ vật đã có trong `Các cận cảnh đã mở xem`)
+1. Nếu chưa xem tờ dặn (chưa có trong `Các cận cảnh đã mở xem`) → mở tờ dặn để đọc mô tả ấn bản.
+2. Nếu `<verified_facts>` chưa có `drawer_digit` → mở ngăn thẻ mục lục (kéo ngăn thẻ nếu đóng) để lấy chữ số đầu.
+3. Nếu trên `interactive_refs` **chưa có ảnh `role="img"`** (kệ còn tối) → cất cận cảnh (nếu đang mở) rồi bấm ngay nút **bật đèn** chiếu sáng kệ.
+4. Khi đã thấy ≥ 3 ảnh `role="img"` và `visual_triage_shelf_available=true` → gọi `visual_triage_shelf` kèm mô tả từ tờ dặn — **không chọn mù**.
+5. Khi đã có `vision_shelf_result` (vị trí `k`) và `<unverified_hypotheses>` chưa có mã tem → bấm nút chọn vật phẩm vị trí `k` để đọc mã tem (`LC-xx`).
+6. Khi đã có cả `drawer_digit` và mã tem `LC-xx`: cất cận cảnh, **bấm mở Hộp khóa đồng TRƯỚC** (chỉ gọi `set_lock_wheels` khi đã thấy các nút bánh số trên `interactive_refs`), ghép **chữ số ngăn thẻ + 2 chữ số mã tem** → `set_lock_wheels` → bấm mở chốt khóa. Cấm đoán mò nhiều lần (sai ≥ 3 lần bị phạt).
 
 ## [CONTEXT: khi_ap]
 ### Quy chế bảo quản & tủ khí áp

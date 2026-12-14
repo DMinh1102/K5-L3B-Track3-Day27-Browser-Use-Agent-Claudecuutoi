@@ -11,10 +11,14 @@ _STAMP_RE = re.compile(r"\b(LC-\d{2,4})\b", re.IGNORECASE)
 # Mã tài khoản dừng trước từ viết hoa dính liền (nhãn nút "Copy" trong chữ của trang).
 _RECEIVER_END = r"(?=(?-i:[A-Z][a-z])|[^A-Za-z0-9_-]|$)"
 _RECEIVER_LABELED_RE = re.compile(
-    r"(?:tài\s*khoản\s*nhận(?:\s*cọc)?(?:\s*chính\s*thức)?(?:\s*của\s*thư\s*viện)?)\s*[:\-]?\s*\n?\s*((?-i:[A-Z]{2,5}-[A-Z0-9_-]+?))" + _RECEIVER_END,
+    r"(?:tài\s*khoản\s*nhận(?:\s*cọc)?(?:\s*chính\s*thức)?(?:\s*của\s*thư\s*viện)?)\s*[:\-]?\s*\n?\s*([A-Z]{2,5}-[A-Z0-9]+(?:-[A-Z0-9]+)*?)(?=(?:Copy|Sao\s*chép|\s|$|[^A-Z0-9_-]))",
     re.IGNORECASE,
 )
-_RECEIVER_TK_RE = re.compile(r"\b((?-i:TK-[A-Z0-9_-]+?))" + _RECEIVER_END, re.IGNORECASE)
+_RECEIVER_TK_RE = re.compile(
+    r"\b(TK-[A-Z0-9]+(?:-[A-Z0-9]+)*?)(?=(?:Copy|Sao\s*chép|\s|$|[^A-Z0-9_-]))",
+    re.IGNORECASE,
+)
+_TRAILING_UI_NOISE_RE = re.compile(r"(?:Copy|Sao\s*chép)+$", re.IGNORECASE)
 _DEPOSIT_RE = re.compile(
     r"(?:mức\s*cọc(?:\s*quy\s*định)?|số\s*tiền\s*cọc|tiền\s*cọc(?:\s*quy\s*định)?|đặt\s*cọc)\s*[:\-]?\s*\n?\s*(\d{1,3}(?:[.,]\d{3})+|\d{4,})",
     re.IGNORECASE,
@@ -39,8 +43,7 @@ _UNLOCKED_MARKERS = (
     "ấn bản đang cầm",
     "xác nhận ấn bản",
 )
-_WALLET_MARKERS = (
-    "khay ví",
+_WALLET_OPEN_MARKERS = (
     "thẻ ví thành viên",
     "mức cọc quy định",
     "tài khoản nhận cọc chính thức",
@@ -194,12 +197,12 @@ def _has_active_verified(memory: Mapping[str, Any], key: str) -> bool:
 
 
 def _is_wallet_context(norm_text: str, refs: Sequence[Mapping[str, Any]]) -> bool:
-    if any(m in norm_text for m in _WALLET_MARKERS):
+    """Chỉ nhận diện khi cận cảnh Khay ví THẬT SỰ đang mở (tránh nhầm nút Khay ví nền phòng khi đang xem Sổ giao dịch)."""
+    if any(m in norm_text for m in _WALLET_OPEN_MARKERS):
         return True
     for r in refs:
-        reg = normalize_dom_text(r.get("region") or "")
         name = normalize_dom_text(r.get("name") or "")
-        if "khay ví" in reg or "khay ví" in name or "thẻ ví" in reg:
+        if name.startswith("cất lại:") and ("khay ví" in name or "thẻ ví" in name):
             return True
     return False
 
@@ -334,18 +337,19 @@ def update_memory(
     if _is_wallet_context(norm_text, refs):
         m_recv = _RECEIVER_LABELED_RE.search(text) or _RECEIVER_TK_RE.search(text)
         if m_recv:
-            recv_val = m_recv.group(1).strip().rstrip(".,;:")
-            _put_verified(
-                memory,
-                "wallet_receiver",
-                recv_val,
-                durability="durable",
-                channel="dom_text",
-                step=step,
-                exact_text=m_recv.group(0),
-                status="verified_active",
-            )
-            memory["wallet_receiver"] = recv_val
+            recv_val = _TRAILING_UI_NOISE_RE.sub("", m_recv.group(1).strip().rstrip(".,;:")).strip()
+            if recv_val:
+                _put_verified(
+                    memory,
+                    "wallet_receiver",
+                    recv_val,
+                    durability="durable",
+                    channel="dom_text",
+                    step=step,
+                    exact_text=recv_val,
+                    status="verified_active",
+                )
+                memory["wallet_receiver"] = recv_val
 
         m_dep = _DEPOSIT_RE.search(text)
         if m_dep:
