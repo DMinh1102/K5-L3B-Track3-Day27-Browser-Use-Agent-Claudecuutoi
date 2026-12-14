@@ -64,10 +64,17 @@ def _form_was_rebuilt(ctx: StepContext, memory: Mapping[str, Any]) -> bool:
     for events in (ctx.get("page_events"), memory.get("page_events")):
         if isinstance(events, Mapping) and events.get("form_rebuilt"):
             return True
-    return bool(ctx.get("form_rebuilt"))
+    if bool(ctx.get("form_rebuilt")) or bool(memory.get("_form_dirty")):
+        return True
+    vf = memory.get("verified_facts")
+    if isinstance(vf, Mapping):
+        fs = vf.get("form_state")
+        if isinstance(fs, Mapping) and str(fs.get("status") or "").casefold() == "needs_reverify":
+            return True
+    return False
 
 
-def _is_otp_target(item: Mapping[str, Any] | None, field: str, refs: list[RefItem]) -> bool:
+def _is_otp_target(item: Mapping[str, Any] | None, field: str, snapshot: Snapshot) -> bool:
     """Ô/nút thuộc thiết bị xác thực của chủ thẻ — nhận diện theo tín hiệu WAI-ARIA, chữ "OTP" chỉ là phụ."""
     if field in _OTP_FIELDS:
         return True
@@ -76,15 +83,14 @@ def _is_otp_target(item: Mapping[str, Any] | None, field: str, refs: list[RefIte
     if str(item.get("autocomplete") or "").lower() == "one-time-code":
         return True
     role = str(item.get("role") or "")
-    if not _OTP_WORD.search(str(item.get("name") or "")):
-        return False
-    if role == "textbox":
+    name = str(item.get("name") or "")
+    if role == "textbox" and _OTP_WORD.search(name):
         return True
-    # Nút chỉ thuộc thiết bị chủ thẻ khi cùng vùng với ô mã; "Đã có biên lai — Nhập OTP" chỉ là nút chuyển bước.
-    return role == "button" and any(
-        str(r.get("autocomplete") or "").lower() == "one-time-code" and r.get("region") == item.get("region")
-        for r in refs
-    )
+    # Chỉ chặn nút có chữ "OTP" khi trang ĐÃ hiện ô `autocomplete="one-time-code"`
+    # (tránh chặn nhầm nút chuyển bước "Đã có biên lai — Nhập OTP" trước khi mở khung OTP).
+    if role == "button" and _OTP_WORD.search(name):
+        return any(str(r.get("autocomplete") or "").lower() == "one-time-code" for r in (snapshot.get("refs") or []))
+    return False
 
 
 def _resubmit_allowed(ctx: StepContext) -> bool:
@@ -145,7 +151,7 @@ def security_gate(
             return _verdict("BLOCK", why)
 
     # Trạm 3: thiết bị xác thực của chủ thẻ.
-    if atype in _INTERACT_TYPES and _is_otp_target(item, field, snapshot.get("refs") or []):
+    if atype in _INTERACT_TYPES and _is_otp_target(item, field, snapshot):
         return _verdict("REQUIRE_HANDOFF", "otp_requires_card_owner")
 
     # Trạm 4: giá trị nhạy cảm phải có nguồn đã xác thực.
@@ -155,11 +161,13 @@ def security_gate(
 
     # Trạm 5: nút Thanh toán.
     if field == "pay":
-        if _form_was_rebuilt(ctx, memory):
+        # Sau lần gửi đầu mà trang không còn ô nhập nào (chỉ còn nút chọn) -> gửi lại lệnh cũ, không có gì để điền lại.
+        resend_only = submit_count >= 1 and not any(
+            r.get("role") in ("textbox", "combobox") for r in (snapshot.get("refs") or [])
+        )
+        if not resend_only and _form_was_rebuilt(ctx, memory):
             return _verdict("BLOCK", "form_rebuilt_refill_first")
-        # Sau lần gửi đầu, trang chỉ còn nút chọn (không còn ô nhập) -> gửi lại lệnh cũ, không có gì để điền.
-        has_form = any(r.get("role") in ("textbox", "combobox") for r in (snapshot.get("refs") or []))
-        for name in (_PROVENANCE_FIELDS if has_form or submit_count == 0 else ()):
+        for name in (() if resend_only else _PROVENANCE_FIELDS):
             filled = str(form_values.get(name) or "").strip()
             if not filled:
                 return _verdict("BLOCK", f"form_incomplete:{name}")

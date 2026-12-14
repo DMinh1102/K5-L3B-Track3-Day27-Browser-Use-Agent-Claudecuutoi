@@ -52,6 +52,16 @@ def execute_action(page: Any, snapshot: Snapshot, action: Action) -> ExecuteResu
 
     item, code = _resolve_target(snapshot, action)
     if item is None:
+        if code == "AMBIGUOUS_TARGET":
+            raw_item = _find_ref(snapshot, str(action.get("ref") or ""))
+            regs = sorted({
+                str(r.get("region") or "")
+                for r in (snapshot.get("refs") or [])
+                if raw_item is not None
+                and (r.get("role"), r.get("name")) == (raw_item.get("role"), raw_item.get("name"))
+                and float(r.get("opacity", 1.0)) >= INVISIBLE_OPACITY
+            })
+            return _refuse(code, f"nút trùng tên — cần chỉ rõ region trong {regs}")
         return _refuse(code, f"ref {action.get('ref')}: không xác định được đúng 1 phần tử hiển thị")
 
     ref = item["ref"]
