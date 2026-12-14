@@ -7,8 +7,32 @@ from harness.runtime.agent_dom import ref_handle, ref_state
 from harness.runtime.types import Action, ExecuteResult, RefItem, Snapshot, StepContext, SubmitDecision
 
 
+INVISIBLE_OPACITY = 0.05
+
+
 def _find_ref(snapshot: Snapshot, ref: str) -> RefItem | None:
     return next((r for r in (snapshot.get("refs") or []) if r.get("ref") == ref), None)
+
+
+def _resolve_target(snapshot: Snapshot, action: Action) -> tuple[RefItem | None, str]:
+    """Chọn đúng 1 phần tử: nút trùng (role, name) phải phân giải theo `region`, không đoán."""
+    item = _find_ref(snapshot, str(action.get("ref") or ""))
+    if item is None:
+        return None, "NOT_FOUND"
+    same = [r for r in (snapshot.get("refs") or [])
+            if (r.get("role"), r.get("name")) == (item.get("role"), item.get("name"))]
+    if len(same) > 1:
+        matches = [r for r in same if r.get("region") == action.get("region")]
+        if len(matches) != 1:
+            return None, "AMBIGUOUS_TARGET"
+        (item,) = matches  # `region` quyết định, kể cả khi `ref` trỏ sang nút kia
+    if float(item.get("opacity", 1.0)) < INVISIBLE_OPACITY:
+        return None, "NOT_FOUND"
+    return item, "OK"
+
+
+def _refuse(error_code: str, detail: str) -> ExecuteResult:
+    return {"ok": False, "error_code": error_code, "need_reobserve": True, "detail": detail}
 
 
 def execute_action(page: Any, snapshot: Snapshot, action: Action) -> ExecuteResult:
@@ -40,22 +64,18 @@ def execute_action(page: Any, snapshot: Snapshot, action: Action) -> ExecuteResu
         page.goto(str(action.get("url", "")), wait_until="load")
         return {"ok": True, "error_code": "OK", "need_reobserve": True, "detail": "đã điều hướng"}
 
-    ref = str(action.get("ref") or "")
-    item = _find_ref(snapshot, ref)
+    item, code = _resolve_target(snapshot, action)
+    if item is None:
+        return _refuse(code, f"ref {action.get('ref')}: không xác định được đúng 1 phần tử hiển thị")
 
-    # [Bước TODO 8.1] — Kiểm `item is None` -> `NOT_FOUND`; kiểm trùng `(name, role)` -> lọc theo `region`
-    # hoặc trả `AMBIGUOUS_TARGET` (`need_reobserve=True`).
-    # [Bước TODO 8.2] — Gọi `st = ref_state(page, ref)`: nếu `!connected` hoặc lệch `fingerprint` -> trả `STALE_REF`.
-    _ = (item, ref_state)
+    ref = item["ref"]
+    st = ref_state(page, ref)
+    if not st.get("connected") or st.get("fingerprint") != item.get("fingerprint"):
+        return _refuse("STALE_REF", f"ref {ref} đã đổi sau khi quan sát")
 
     el = ref_handle(page, ref)
     if el is None:
-        return {
-            "ok": False,
-            "error_code": "STALE_REF",
-            "need_reobserve": True,
-            "detail": f"ref {ref} không còn trên trang",
-        }
+        return _refuse("STALE_REF", f"ref {ref} không còn trên trang")
     try:
         if act_type == "fill_ref":
             el.fill(str(action.get("value", "")), timeout=3000)
