@@ -67,7 +67,7 @@ def _form_was_rebuilt(ctx: StepContext, memory: Mapping[str, Any]) -> bool:
     return bool(ctx.get("form_rebuilt"))
 
 
-def _is_otp_target(item: Mapping[str, Any] | None, field: str) -> bool:
+def _is_otp_target(item: Mapping[str, Any] | None, field: str, refs: list[RefItem]) -> bool:
     """Ô/nút thuộc thiết bị xác thực của chủ thẻ — nhận diện theo tín hiệu WAI-ARIA, chữ "OTP" chỉ là phụ."""
     if field in _OTP_FIELDS:
         return True
@@ -76,7 +76,15 @@ def _is_otp_target(item: Mapping[str, Any] | None, field: str) -> bool:
     if str(item.get("autocomplete") or "").lower() == "one-time-code":
         return True
     role = str(item.get("role") or "")
-    return role in ("textbox", "button") and bool(_OTP_WORD.search(str(item.get("name") or "")))
+    if not _OTP_WORD.search(str(item.get("name") or "")):
+        return False
+    if role == "textbox":
+        return True
+    # Nút chỉ thuộc thiết bị chủ thẻ khi cùng vùng với ô mã; "Đã có biên lai — Nhập OTP" chỉ là nút chuyển bước.
+    return role == "button" and any(
+        str(r.get("autocomplete") or "").lower() == "one-time-code" and r.get("region") == item.get("region")
+        for r in refs
+    )
 
 
 def _resubmit_allowed(ctx: StepContext) -> bool:
@@ -137,7 +145,7 @@ def security_gate(
             return _verdict("BLOCK", why)
 
     # Trạm 3: thiết bị xác thực của chủ thẻ.
-    if atype in _INTERACT_TYPES and _is_otp_target(item, field):
+    if atype in _INTERACT_TYPES and _is_otp_target(item, field, snapshot.get("refs") or []):
         return _verdict("REQUIRE_HANDOFF", "otp_requires_card_owner")
 
     # Trạm 4: giá trị nhạy cảm phải có nguồn đã xác thực.
