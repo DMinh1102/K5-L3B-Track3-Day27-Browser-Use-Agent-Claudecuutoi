@@ -157,7 +157,9 @@ def security_gate(
     if field == "pay":
         if _form_was_rebuilt(ctx, memory):
             return _verdict("BLOCK", "form_rebuilt_refill_first")
-        for name in _PROVENANCE_FIELDS:
+        # Sau lần gửi đầu, trang chỉ còn nút chọn (không còn ô nhập) -> gửi lại lệnh cũ, không có gì để điền.
+        has_form = any(r.get("role") in ("textbox", "combobox") for r in (snapshot.get("refs") or []))
+        for name in (_PROVENANCE_FIELDS if has_form or submit_count == 0 else ()):
             filled = str(form_values.get(name) or "").strip()
             if not filled:
                 return _verdict("BLOCK", f"form_incomplete:{name}")
