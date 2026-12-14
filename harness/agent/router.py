@@ -67,12 +67,9 @@ def _visible(refs: list[Any]) -> list[Mapping[str, Any]]:
 
 
 def _is_blind_shelf(refs: list[Mapping[str, Any]]) -> bool:
-    """Kệ nhiều ảnh (role=img) mà tên chỉ khác nhau ở số thứ tự -> chữ không mô tả được bìa sách."""
+    """Lưới >= 3 ảnh hiển thị (`role="img"`) trên kệ trưng bày -> bắt buộc bật `gemini-decision-1`."""
     imgs = [r for r in refs if r.get("role") == "img"]
-    if len(imgs) < 3:
-        return False
-    shapes = {re.sub(r"[\d\W_]+", " ", _fold(r.get("name"))).strip() for r in imgs}
-    return len(shapes) <= max(1, len(imgs) // 3)
+    return len(imgs) >= 3
 
 
 def _is_exit_door_text(folded_line: str) -> bool:

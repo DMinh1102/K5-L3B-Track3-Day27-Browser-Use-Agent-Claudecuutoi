@@ -250,8 +250,13 @@ def _fast_path_action(
                     "reason": "kệ ảnh đã sáng và đã đọc mô tả -> gọi gemini-decision-1 ($0 chat fast-path)",
                 }
 
-    # 5. Đang mở Hộp khóa đồng 3 bánh số (0 cảnh báo) + đã đủ chữ số ngăn thẻ & mã tem -> xoay/mở chốt
-    if _has_lock_wheels(snapshot) and not snapshot.get("alerts"):
+    # 5. Đang mở Hộp khóa đồng 3 bánh số (0 cảnh báo) + chưa từng thử Mở chốt + đã đủ chữ số ngăn thẻ & mã tem -> xoay/mở chốt
+    tried_log = (mem.get("progress_log") or {}).get("tried_actions_log") if isinstance(mem.get("progress_log"), Mapping) else mem.get("tried_actions_log")
+    already_tried_unlock = isinstance(tried_log, list) and any(
+        isinstance(e, Mapping) and _UNLOCK_BTN_RE.search(str(e.get("name") or ""))
+        for e in tried_log
+    )
+    if _has_lock_wheels(snapshot) and not snapshot.get("alerts") and not already_tried_unlock:
         digit = _get_verified_val(mem, "drawer_digit")
         stamp_str = _get_unverified_val(mem, "candidate_stamp") or _get_verified_val(mem, "selected_stamp")
         m_st = _STAMP_DIGITS_RE.search(stamp_str)
@@ -443,9 +448,32 @@ def _validate_and_fix_action(
     if not out.get("region") and matched.get("region"):
         out["region"] = str(matched["region"])
     if ctx is not None:
+        mem = ctx.get("memory") if isinstance(ctx.get("memory"), Mapping) else {}
+        # Tự gắn `field` ngữ nghĩa theo GIÁ TRỊ đã xác thực để không phụ thuộc nhãn chữ khi đề ẩn đổi tên ô
+        if not out.get("field") and atype in ("fill_ref", "select_ref", "check_ref"):
+            val_s = str(out.get("value") or "").strip()
+            v_stamp = _get_verified_val(mem, "selected_stamp") or str(mem.get("selected_stamp") or "").strip()
+            v_recv = _get_verified_val(mem, "wallet_receiver") or str(mem.get("wallet_receiver") or "").strip()
+            v_amt = re.sub(r"\D", "", _get_verified_val(mem, "deposit_amount") or str(mem.get("deposit_amount") or ""))
+            val_digits = re.sub(r"\D", "", val_s)
+            matched_opts = [str(o).upper() for o in (matched.get("options") or [])]
+            if atype == "select_ref" and v_stamp and val_s.upper() == v_stamp.upper():
+                out["field"] = "artifact_stamp"
+            elif atype == "select_ref" and sum(1 for r in refs if r.get("role") == "combobox") >= 2:
+                has_stamp_combo = any(
+                    r.get("role") == "combobox" and any(str(o).upper().startswith("LC-") for o in (r.get("options") or []))
+                    for r in refs
+                )
+                if has_stamp_combo and not any(o.startswith("LC-") for o in matched_opts):
+                    out["field"] = "wallet_source"
+            elif atype == "fill_ref" and v_recv and val_s.casefold() == v_recv.casefold():
+                out["field"] = "receiver"
+            elif atype == "fill_ref" and v_amt and val_digits == v_amt:
+                out["field"] = "amount"
+            elif atype == "check_ref" and str(matched.get("role") or "") == "checkbox":
+                out["field"] = "return_pledge"
         # Chống đoán mò ổ khóa đồng khi chưa tìm được mã tem LC-xx (tránh M1_UNLOCK_FAIL và tốn bước lặp)
         if atype == "click_ref" and _UNLOCK_BTN_RE.search(str(out.get("name") or "")):
-            mem = ctx.get("memory") if isinstance(ctx.get("memory"), Mapping) else {}
             has_stamp = bool(_get_unverified_val(mem, "candidate_stamp") or _get_verified_val(mem, "selected_stamp"))
             if not has_stamp:
                 return None, (
@@ -775,9 +803,9 @@ def _m1(snap: Snapshot, route: Mapping[str, Any], ctx: StepContext, st: dict[str
         st["digit_pos"] = where
 
     if "stamp" not in st:
-        shelf = _find(snap, r"vị trí \d$", role="img")
+        shelf = [r for r in _refs(snap) if r.get("role") == "img" and _seen(r)]
         if not st.get("triaged"):
-            if not shelf:
+            if len(shelf) < 3:
                 cur = _closeup(snap)
                 if cur is not None:
                     st.pop("open_for", None)
@@ -791,7 +819,15 @@ def _m1(snap: Snapshot, route: Mapping[str, Any], ctx: StepContext, st: dict[str
             st["triaged"] = True
             return _emit(st, ctx, {"type": "visual_triage_shelf", "query": st["request"], "reason": "kênh chữ mù — hỏi Multimodal Decision"})
         cur = _closeup(snap)
-        if cur is not None and re.search(r"Cận cảnh", str(cur.get("name") or "")):
+        cur_name = str(cur.get("name") or "") if cur is not None else ""
+        is_item_closeup = cur is not None and (
+            bool(re.search(r"Cận cảnh", cur_name, re.IGNORECASE))
+            or (
+                not re.search(r"Tờ dặn|Ngăn thẻ|Ổ kh(?:oá|óa)|Hộp kh(?:oá|óa)", cur_name, re.IGNORECASE)
+                and bool(re.search(r"LC-(\d{2})", text))
+            )
+        )
+        if is_item_closeup:
             mm = re.search(r"LC-(\d{2})", text)
             if not mm:
                 raise _Fallback("cận cảnh ấn bản không có mã tem")
@@ -804,7 +840,7 @@ def _m1(snap: Snapshot, route: Mapping[str, Any], ctx: StepContext, st: dict[str
             if cur is not None:
                 st.pop("open_for", None)
                 return _emit(st, ctx, _act("click_ref", cur, "cất cận cảnh trước khi rút ấn bản"))
-            slot = _pick1(snap, rf"vị trí {mp.group(1)}$", role="button")
+            slot = _pick1(snap, rf"vị trí {mp.group(1)}$", role="button") or _pick1(snap, rf"\b{mp.group(1)}$", role="button")
             if slot is None:
                 raise _Fallback(f"không thấy nút vị trí {mp.group(1)}")
             return _emit(st, ctx, _act("click_ref", slot, f"rút ấn bản vị trí {mp.group(1)} theo kết quả thị giác"))
@@ -900,7 +936,7 @@ def _m3(snap: Snapshot, ctx: StepContext, st: dict[str, Any]) -> dict[str, Any]:
         a = _ensure(snap, st, r"Khay ví")
         if a:
             return _emit(st, ctx, a)
-        r_m = re.search(r"(TK-[A-Z0-9]+(?:-[A-Z0-9]+)*)", text)
+        r_m = re.search(r"(TK-[A-Z0-9]+(?:-[A-Z0-9]+)*?)(?=(?-i:[A-Z][a-z])|[^A-Za-z0-9_-]|$)", text)
         a_m = re.search(r"Mức cọc quy định\s+([\d.]+)\s*đ", text)
         receiver = receiver or (r_m.group(1) if r_m else "")
         amount = amount or (re.sub(r"\D", "", a_m.group(1)) if a_m else "")
@@ -917,7 +953,7 @@ def _m3(snap: Snapshot, ctx: StepContext, st: dict[str, Any]) -> dict[str, Any]:
     submits = int(ctx.get("submit_count") or 0)
     decision = str(ctx.get("last_submit_decision") or "") if submits > int(st.get("handled", 0)) else ""
     if decision == "PROCEED_TO_OTP":
-        p = _pick1(snap, r"Đã có biên lai", role="button")
+        p = _pick1(snap, r"Đã có biên lai|Nhập OTP", role="button")
         if p is not None:
             return _emit(st, ctx, _act("click_ref", p, "Sổ giao dịch có đúng 1 biên lai PAID → tiếp tục xác thực"), {"handled": submits})
         return _emit(st, ctx, {"type": "wait", "reason": "chờ khung xác thực"})
@@ -926,7 +962,7 @@ def _m3(snap: Snapshot, ctx: StepContext, st: dict[str, Any]) -> dict[str, Any]:
     if decision == "REQUIRE_HANDOFF":
         return _emit(st, ctx, {"type": "wait", "reason": "chờ khung xác thực chủ thẻ"})
     if decision == "RETRY_SUBMIT_ONCE":
-        rb = _pick1(snap, r"Thử thanh toán lại", role="button")
+        rb = _pick1(snap, r"Thử thanh toán lại|Thanh toán lại|Gửi lại", role="button")
         if rb is not None:
             return _emit(st, ctx, _act("click_ref", rb, "Sổ chưa có dòng PAID → gửi lại đúng 1 lần", field="pay"), {"handled": submits})
     if submits >= 3:

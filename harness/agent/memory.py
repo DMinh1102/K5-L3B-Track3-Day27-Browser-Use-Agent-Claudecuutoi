@@ -18,6 +18,9 @@ _RECEIVER_TK_RE = re.compile(
     r"\b(TK-[A-Z0-9]+(?:-[A-Z0-9]+)*?)(?=(?:Copy|Sao\s*chép|\s|$|[^A-Z0-9_-]))",
     re.IGNORECASE,
 )
+_RECEIVER_BEFORE_COPY_RE = re.compile(
+    r"(?:^|\n)\s*((?-i:[A-Z]{2,5}-[A-Z0-9][A-Z0-9_-]{1,}?))(?=(?:Copy|Sao\s*chép))",
+)
 _TRAILING_UI_NOISE_RE = re.compile(r"(?:Copy|Sao\s*chép)+$", re.IGNORECASE)
 _DEPOSIT_RE = re.compile(
     r"(?:mức\s*cọc(?:\s*quy\s*định)?|số\s*tiền\s*cọc|tiền\s*cọc(?:\s*quy\s*định)?|đặt\s*cọc)\s*[:\-]?\s*\n?\s*(\d{1,3}(?:[.,]\d{3})+|\d{4,})",
@@ -336,6 +339,12 @@ def update_memory(
     # 1. Trích dữ kiện bền từ Khay ví (tài khoản nhận cọc & mức cọc quy định)
     if _is_wallet_context(norm_text, refs):
         m_recv = _RECEIVER_LABELED_RE.search(text) or _RECEIVER_TK_RE.search(text)
+        if m_recv is None:
+            for cand_m in _RECEIVER_BEFORE_COPY_RE.finditer(text):
+                cand = cand_m.group(1).strip()
+                if not cand.upper().startswith(("VI-", "PH-", "TV-", "LC-")):
+                    m_recv = cand_m
+                    break
         if m_recv:
             recv_val = _TRAILING_UI_NOISE_RE.sub("", m_recv.group(1).strip().rstrip(".,;:")).strip()
             if recv_val:

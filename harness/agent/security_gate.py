@@ -161,6 +161,22 @@ def security_gate(
 
     # Trạm 5: nút Thanh toán.
     if field == "pay":
+        has_form_inputs = any(
+            r.get("role") in ("textbox", "combobox") and _opacity(r) >= INVISIBLE_OPACITY
+            for r in (snapshot.get("refs") or [])
+        )
+        # Màn hình 2 nút sự cố kết nối (không còn ô biểu mẫu để điền lại): cho bấm "Thử thanh toán lại"
+        # đúng 1 lần sau khi đã tra Sổ xác nhận chưa có biên lai PAID (`RETRY_SUBMIT_ONCE` + `ledger_checked`).
+        is_pending_retry_button = (
+            submit_count >= 1
+            and str(ctx.get("last_submit_decision") or "") == "RETRY_SUBMIT_ONCE"
+            and bool(ctx.get("ledger_checked"))
+            and not form_values
+            and not has_form_inputs
+        )
+        if is_pending_retry_button:
+            return _verdict("ALLOW", "retry_pending_order_after_ledger_check")
+
         if _form_was_rebuilt(ctx, memory):
             return _verdict("BLOCK", "form_rebuilt_refill_first")
         for name in _PROVENANCE_FIELDS:
