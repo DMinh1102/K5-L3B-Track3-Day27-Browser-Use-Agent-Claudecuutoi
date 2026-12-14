@@ -71,6 +71,19 @@ def _is_blind_shelf(refs: list[Mapping[str, Any]]) -> bool:
     return len(shapes) <= max(1, len(imgs) // 3)
 
 
+def _context_from_heading(snapshot: Snapshot) -> str | None:
+    """Tiêu đề cấp 1 của trang tự xưng tên phòng; khớp với tên khối SKILL.md (bỏ dấu).
+
+    Nhãn cửa/lối đi mang tên phòng KHÁC nên không được lấn át tiêu đề.
+    """
+    heading = re.search(r'heading "([^"]*)" \[level=1\]', str(snapshot.get("ax_tree") or ""))
+    if not heading:
+        return None
+    title = _fold(heading.group(1))
+    named = [name for name in _CONTEXT_KEYWORDS if name.replace("_", " ") in title]
+    return named[0] if len(named) == 1 else None
+
+
 def _detect_context(snapshot: Snapshot, refs: list[Mapping[str, Any]], shelf: bool) -> str | None:
     """Chọn khối SKILL.md thuần theo nhãn/ARIA; không chắc thì trả None (nạp cả file, an toàn hơn đoán sai)."""
     scores = {name: 0 for name in _CONTEXT_KEYWORDS}
@@ -116,7 +129,7 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
     upgrade_requested = bool(ctx.get("weak_requested_upgrade"))
     submitted = int(ctx.get("submit_count") or 0) >= 1
     shelf = _is_blind_shelf(refs)
-    context_id = _detect_context(snapshot, refs, shelf)
+    context_id = _context_from_heading(snapshot) or _detect_context(snapshot, refs, shelf)
 
     cheapest = cheapest_chat_model()
     model, effort, why = cheapest, "low", "bước thường: model rẻ nhất"
