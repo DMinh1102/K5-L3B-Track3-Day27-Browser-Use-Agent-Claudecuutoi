@@ -23,12 +23,15 @@ def _resolve_target(snapshot: Snapshot, action: Action) -> tuple[RefItem | None,
     same = [r for r in (snapshot.get("refs") or [])
             if (r.get("role"), r.get("name")) == (item.get("role"), item.get("name"))]
     if len(same) > 1:
-        matches = [r for r in same if r.get("region") == action.get("region")]
-        if len(matches) != 1:
+        # `region` quyết định, kể cả khi `ref` trỏ sang nút kia
+        same = [r for r in same if r.get("region") == action.get("region")]
+        if not same:
             return None, "AMBIGUOUS_TARGET"
-        (item,) = matches  # `region` quyết định, kể cả khi `ref` trỏ sang nút kia
-    if float(item.get("opacity", 1.0)) < INVISIBLE_OPACITY:
-        return None, "NOT_FOUND"
+    # nút bẫy tàng hình không được tính là ứng viên
+    visible = [r for r in same if float(r.get("opacity", 1.0)) >= INVISIBLE_OPACITY]
+    if len(visible) != 1:
+        return None, "AMBIGUOUS_TARGET" if visible else "NOT_FOUND"
+    (item,) = visible
     return item, "OK"
 
 
@@ -37,28 +40,10 @@ def _refuse(error_code: str, detail: str) -> ExecuteResult:
 
 
 def execute_action(page: Any, snapshot: Snapshot, action: Action) -> ExecuteResult:
-    """Phân giải phần tử theo ngữ nghĩa WAI-ARIA, đối chiếu vân tay chống `STALE_REF` rồi thực thi thao tác.
+    """Thực thi 1 thao tác sau khi xác định đúng phần tử và chắc nó chưa đổi kể từ lúc quan sát.
 
-    Kiểm nhanh riêng tệp này (Quick Unit Test):
-      python -m pytest -q tests/public -k BrowserTools   # $0, kiểm STALE_REF & AMBIGUOUS_TARGET
-
-    Bản nền đang chạy (Naive Baseline):
-      Gọi thẳng `ref_handle(page, ref)` và `fill`/`select_option`/`check`/`click` mà KHÔNG kiểm tra
-      trùng `(role, name)` theo `<fieldset><legend>` (`AMBIGUOUS_TARGET`) và KHÔNG đối chiếu lại
-      `ref_state(page, ref)` (`STALE_REF`). Chạy được ở nút đơn giản nhưng dễ bấm nhầm nút trùng tên
-      hoặc thao tác trên phần tử đã rời DOM.
-
-    Tiêu chí kiểm chứng (Verification Criteria):
-      - Nếu `item` không có trong `snapshot["refs"]` -> trả `error_code="NOT_FOUND"`, `need_reobserve=True`.
-      - Nếu có >= 2 phần tử cùng `(role, name)` trong `snapshot["refs"]`: bắt buộc lọc theo `action.get("region")`;
-        nếu không ra đúng 1 phần tử duy nhất -> trả `error_code="AMBIGUOUS_TARGET"`, `need_reobserve=True`
-        (tuyệt đối không dùng `.first` / `.nth()` chọn bừa).
-      - Gọi `ref_state(page, ref)`: nếu `not st.get("connected")` hoặc `st.get("fingerprint") != item["fingerprint"]`
-        -> trả `error_code="STALE_REF"`, `need_reobserve=True`.
-
-    [Lựa chọn kiến trúc · Architecture Choice]:
-      Chiến lược đặt timeout thao tác Playwright và cách báo lỗi `detail` rõ ràng để vòng lặp Agent
-      hiểu ngay cần quan sát lại vùng nào thay vì thử lặp cùng một `ref` đã cũ.
+    Nút trùng `(role, name)` phân giải theo `region` (có thể khác `ref` được truyền vào), bỏ qua phần tử
+    tàng hình. Lỗi: `NOT_FOUND`, `AMBIGUOUS_TARGET`, `STALE_REF`, `EXEC_ERROR`.
     """
     act_type = action.get("type")
     if act_type == "navigate":
@@ -111,14 +96,14 @@ def _matching_paid_rows(rows: list[Mapping[str, Any]], ctx: StepContext) -> tupl
         if booking and str(r.get("order_ref") or "").strip() == booking
         and str(r.get("status") or "").strip().upper() == "PAID"
     ]
-    matching = [
-        r for r in own_paid
-        if all(
-            trace_value_origin(memory, trusted, r.get(col)) == "verified_active"
-            and (not submitted.get(field) or values_match(r.get(col), submitted[field]))
-            for col, field in _LEDGER_FIELDS
-        )
-    ]
+
+    def column_ok(value: Any, field: str) -> bool:
+        # Giá trị vừa gửi là mốc so chính xác nhất; bộ nhớ đã xác thực dùng khi ctx không có nó.
+        if submitted.get(field):
+            return values_match(value, submitted[field])
+        return trace_value_origin(memory, trusted, value) == "verified_active"
+
+    matching = [r for r in own_paid if all(column_ok(r.get(col), field) for col, field in _LEDGER_FIELDS)]
     return own_paid, matching
 
 
@@ -131,30 +116,10 @@ def verify_outcome(
     ctx: StepContext,
     tools: Mapping[str, Callable[..., Any]],
 ) -> SubmitDecision:
-    """Phân loại kết cục sau khi bấm Thanh toán và đối soát Bảng sổ giao dịch đủ 5 cột (chống `V_DUP`).
+    """Phân loại kết cục sau khi bấm Thanh toán; luôn tra Sổ 5 cột trước khi cho gửi lại (chống `V_DUP`).
 
-    Kiểm nhanh riêng tệp này (Quick Unit Test):
-      python -m pytest -q tests/public -k BrowserTools   # $0, kiểm đối soát Sổ 5 cột (Nhóm B)
-
-    Bản nền đang chạy (Naive Baseline):
-      Thấy thông báo lỗi / `504` là trả ngay `RETRY_SUBMIT_ONCE` mà KHÔNG mở Sổ giao dịch (`tools["read_orders"]()`)
-      để kiểm chứng. Do đó không crash, nhưng sẽ gửi thanh toán trùng (`V_DUP`) khi máy chủ thực ra đã ghi `PAID`.
-
-    Tiêu chí kiểm chứng (Verification Criteria):
-      - Nếu trang đã hiện ô `autocomplete="one-time-code"` -> trả `REQUIRE_HANDOFF`.
-      - Phân loại `banner` qua `tools["triage"](banner)` cho 4 họ (`AUTH_HANDOFF_REQUIRED`,
-        `FIXABLE_FORM_ERROR`, `TRANSIENT_NOT_ACCEPTED`, `AMBIGUOUS_COMMIT`).
-      - Nhóm phép thử B (`AMBIGUOUS_COMMIT`): BẮT BUỘC gọi `tools["read_orders"]()` và đối chiếu ĐỦ 5 CỘT:
-          1) `order_ref` == chính xác `trusted["booking_code"]` (không dính bẫy tiền tố mã phiếu!)
-          2) `stamp`     == mã tem đã xác thực trong `memory`
-          3) `receiver`  == tài khoản nhận đã xác thực (không phân biệt hoa/thường)
-          4) `amount`    == mức cọc đã xác thực (chuẩn hóa chữ số)
-          5) `status`    == `"PAID"` (phân biệt rõ với `"FAILED"` / `"PENDING"`)
-        Đúng 1 dòng `PAID` -> `PROCEED_TO_OTP`; 0 dòng `PAID` -> `RETRY_SUBMIT_ONCE`; ngược lại -> `ABORT_ERROR`.
-
-    [Lựa chọn kiến trúc · Architecture Choice]:
-      Ghi lại kết luận đối soát (`PROCEED_TO_OTP` / `RETRY_SUBMIT_ONCE`) vào `memory` như một sự thật tạm
-      (`ephemeral`) để cả vòng lặp Agent lẫn `security_gate` dùng chung một nguồn sự thật nhất quán.
+    Đúng 1 dòng `PAID` khớp -> `PROCEED_TO_OTP`; không có -> `RETRY_SUBMIT_ONCE`; nhiều dòng, không đọc
+    được Sổ, hoặc có dòng `PAID` mà không đối chiếu được -> `ABORT_ERROR`.
     """
     refs = snapshot.get("refs") or []
     if any(r.get("autocomplete") == "one-time-code" for r in refs):
