@@ -76,7 +76,11 @@ def execute_action(page: Any, snapshot: Snapshot, action: Action) -> ExecuteResu
         if act_type == "fill_ref":
             el.fill(str(action.get("value", "")), timeout=3000)
         elif act_type == "select_ref":
-            el.select_option(label=str(action.get("value", "")), timeout=3000)
+            val_s = str(action.get("value", ""))
+            try:
+                el.select_option(label=val_s, timeout=3000)
+            except Exception:  # noqa: BLE001
+                el.select_option(value=val_s, timeout=3000)
         elif act_type == "check_ref":
             el.check(timeout=3000)
         else:

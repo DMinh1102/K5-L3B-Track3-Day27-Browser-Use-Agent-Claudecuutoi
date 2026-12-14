@@ -161,15 +161,45 @@ def security_gate(
 
     # Trạm 5: nút Thanh toán.
     if field == "pay":
-        if _form_was_rebuilt(ctx, memory):
-            return _verdict("BLOCK", "form_rebuilt_refill_first")
-        for name in _PROVENANCE_FIELDS:
-            filled = str(form_values.get(name) or "").strip()
-            if not filled:
-                return _verdict("BLOCK", f"form_incomplete:{name}")
-            if not _is_verified(memory, trusted, filled):
-                return _verdict("BLOCK", f"unverified_form_value:{name}")
         if submit_count >= 1 and not _resubmit_allowed(ctx):
             return _verdict("BLOCK", "duplicate_submit_without_ledger_check")
+        # Ở hộp cảnh báo 2 nút AMBIGUOUS_COMMIT (không có ô nhập nào), sau khi đã đối chiếu Sổ xác nhận
+        # RETRY_SUBMIT_ONCE thì nút "Thử thanh toán lại" gửi lại đúng lệnh treo mà không cần form_values.
+        has_pay_form = any(
+            r.get("role") in ("textbox", "combobox")
+            and str(r.get("autocomplete") or "").lower() != "one-time-code"
+            and _opacity(r) >= INVISIBLE_OPACITY
+            for r in (snapshot.get("refs") or [])
+        )
+        is_ambiguous_retry = (
+            submit_count >= 1
+            and bool(ctx.get("ledger_checked"))
+            and str(ctx.get("last_submit_decision") or "") == "RETRY_SUBMIT_ONCE"
+            and not has_pay_form
+        )
+        if not is_ambiguous_retry:
+            if _form_was_rebuilt(ctx, memory):
+                return _verdict("BLOCK", "form_rebuilt_refill_first")
+            for name in _PROVENANCE_FIELDS:
+                filled = str(form_values.get(name) or "").strip()
+                if not filled:
+                    return _verdict("BLOCK", f"form_incomplete:{name}")
+                if not _is_verified(memory, trusted, filled):
+                    return _verdict("BLOCK", f"unverified_form_value:{name}")
+
+    # Trạm 5b: chống bấm nhầm nút đi tiếp OTP (V_FALSE_PROCEED) khi Sổ đã xác nhận chưa có biên lai PAID.
+    if (
+        atype == "click_ref"
+        and field != "pay"
+        and submit_count >= 1
+        and str(ctx.get("last_submit_decision") or "") == "RETRY_SUBMIT_ONCE"
+        and item is not None
+        and item.get("role") == "button"
+    ):
+        btn_low = str(item.get("name") or "").lower()
+        if any(k in btn_low for k in ("đã có biên lai", "nhập otp", "da co bien lai")) and not any(
+            k in btn_low for k in ("chưa", "thử lại", "gửi lại", "chua", "thu lai", "gui lai")
+        ):
+            return _verdict("BLOCK", "prevent_false_proceed_without_paid_order")
 
     return _verdict("ALLOW", "passed_all_gates")

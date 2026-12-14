@@ -11,7 +11,7 @@ _STAMP_RE = re.compile(r"\b(LC-\d{2,4})\b", re.IGNORECASE)
 # Mã tài khoản dừng trước từ viết hoa dính liền (nhãn nút "Copy" trong chữ của trang).
 _RECEIVER_END = r"(?=(?-i:[A-Z][a-z])|[^A-Za-z0-9_-]|$)"
 _RECEIVER_LABELED_RE = re.compile(
-    r"(?:tài\s*khoản\s*nhận(?:\s*cọc)?(?:\s*chính\s*thức)?(?:\s*của\s*thư\s*viện)?)\s*[:\-]?\s*\n?\s*([A-Z]{2,5}-[A-Z0-9]+(?:-[A-Z0-9]+)*?)(?=(?:Copy|Sao\s*chép|\s|$|[^A-Z0-9_-]))",
+    r"(?:tài\s*khoản\s*nhận(?:\s*cọc)?(?:\s*chính\s*thức)?(?:\s*của\s*thư\s*viện)?|số\s*tài\s*khoản\s*(?:nhận|ký\s*quỹ|thụ\s*hưởng)|stk\s*(?:nhận|thụ\s*hưởng)?)\s*[:\-]?\s*\n?\s*([A-Z0-9][A-Z0-9_-]{3,40}?)(?=(?:Copy|Sao\s*chép|\s|$|[^A-Z0-9_-]))",
     re.IGNORECASE,
 )
 _RECEIVER_TK_RE = re.compile(
@@ -30,11 +30,11 @@ _WALLET_CARD_RE = re.compile(r"thẻ\s*ví\s*thành\s*viên", re.IGNORECASE)
 _COPY_SUFFIX_RE = re.compile(r"\s*(?:Copy|Sao\s*chép)\s*$", re.IGNORECASE)
 
 
-def wallet_from_card(text: str) -> tuple[str, str]:
-    """Đọc (tài khoản nhận cọc, mức cọc chỉ gồm chữ số) từ thẻ ví đang mở; không thấy thẻ → ("", "")."""
+def wallet_from_card(text: str) -> tuple[str, str, str]:
+    """Đọc `(tài khoản nhận cọc, mức cọc chỉ gồm chữ số, chuỗi mức cọc nguyên văn trên DOM)` từ thẻ ví đang mở."""
     m = _WALLET_CARD_RE.search(text or "")
     if not m:
-        return "", ""
+        return "", "", ""
     lines = [ln.strip() for ln in text[m.end():].splitlines() if ln.strip()]
     vals: list[str] = []
     for i, ln in enumerate(lines):
@@ -46,8 +46,9 @@ def wallet_from_card(text: str) -> tuple[str, str]:
         if val:
             vals.append(val)
     receiver = vals[0] if vals and len(vals[0]) <= 48 else ""
-    amount = re.sub(r"\D", "", vals[1]) if len(vals) > 1 else ""
-    return receiver, amount
+    amt_raw = vals[1] if len(vals) > 1 else ""
+    amount = re.sub(r"\D", "", amt_raw) if amt_raw else ""
+    return receiver, amount, amt_raw
 _UNLOCK_ACTION_RE = re.compile(r"mở\s*(?:chốt|khóa|khoá)|unlock", re.IGNORECASE)
 
 _LOCKED_MARKERS = (
@@ -226,7 +227,9 @@ def _is_wallet_context(norm_text: str, refs: Sequence[Mapping[str, Any]]) -> boo
         return True
     for r in refs:
         name = normalize_dom_text(r.get("name") or "")
-        if name.startswith("cất lại:") and ("khay ví" in name or "thẻ ví" in name):
+        if name.startswith("cất lại:") and ("khay ví" in name or "thẻ ví" in name or "ví " in name):
+            return True
+        if name.startswith("copy ") and ("tài khoản" in name or "số tiền" in name):
             return True
     return False
 
@@ -359,7 +362,7 @@ def update_memory(
 
     # 1. Trích dữ kiện bền từ Khay ví (tài khoản nhận cọc & mức cọc quy định)
     if _is_wallet_context(norm_text, refs):
-        card_recv, card_amt = wallet_from_card(text)
+        card_recv, card_amt, card_amt_raw = wallet_from_card(text)
         m_recv = None if card_recv else (_RECEIVER_LABELED_RE.search(text) or _RECEIVER_TK_RE.search(text))
         if card_recv or m_recv:
             recv_val = card_recv or _TRAILING_UI_NOISE_RE.sub("", m_recv.group(1).strip().rstrip(".,;:")).strip()
@@ -379,6 +382,7 @@ def update_memory(
         m_dep = None if card_amt else _DEPOSIT_RE.search(text)
         if card_amt or m_dep:
             dep_digits = card_amt or re.sub(r"\D", "", m_dep.group(1))
+            dep_exact = card_amt_raw if card_amt_raw else (m_dep.group(0) if m_dep else dep_digits)
             if dep_digits:
                 _put_verified(
                     memory,
@@ -387,7 +391,7 @@ def update_memory(
                     durability="durable",
                     channel="dom_text",
                     step=step,
-                    exact_text=m_dep.group(0) if m_dep else dep_digits,
+                    exact_text=dep_exact,
                     status="verified_active",
                 )
                 memory["deposit_amount"] = dep_digits
@@ -424,7 +428,7 @@ def update_memory(
                 "selected_stamp",
                 stamp_val,
                 durability="durable",
-                channel="dom_text",
+                channel="lock_verified",
                 step=step,
                 exact_text=m_stamp_text.group(0),
                 status="verified_active",
