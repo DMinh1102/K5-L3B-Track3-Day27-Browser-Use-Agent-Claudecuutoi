@@ -1094,7 +1094,7 @@ def _slot_from_prompt(ctx: Mapping[str, Any]) -> int:
 
 
 def _vision_model_for_m1(ctx: Mapping[str, Any], hard: bool = False) -> str:
-    """Ưu tiên model thị giác mạnh nhất (gemini-4-hydrogen) cho 1–3 bước soi ảnh kệ/cận cảnh m1 (~$0,003/lượt)."""
+    """Ưu tiên model thị giác mạnh nhất (gemini-4-hydrogen) cho 1–3 bước soi ảnh kệ/cận cảnh m1 (chi phí rất nhỏ mỗi lượt)."""
     _ = hard
     budget = ctx.get("budget_remaining_usd")
     if isinstance(budget, (int, float)):

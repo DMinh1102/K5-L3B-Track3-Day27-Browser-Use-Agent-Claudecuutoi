@@ -164,7 +164,7 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
 
     cheapest = cheapest_chat_model()
     # Bậc 2 (gemini-3.1-flash-lite + reasoning=low) làm nền: thông minh hơn 2.5-flash-lite nên không lặp bước,
-    # tổng chi phí cả 4 phòng vẫn chỉ ~$0,012–$0,018 (thấp hơn 3x so với ngưỡng thưởng +5 là $0,05).
+    # tổng chi phí cả 4 phòng vẫn thấp hơn nhiều so với ngưỡng thưởng +5 (0,5 × T0 trong budget.json).
     model, effort, why = _TIER_LOW2, "low", "bước chuẩn: bậc 2 + suy luận nhẹ (ổn định, không lặp bước)"
 
     # Quầy thu ngân / khung OTP: bậc 3 (gemini-3.5-flash-lite + low) để giải gọn ~7 bước, 0 lặp, 0 phạt
